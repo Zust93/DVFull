@@ -2168,6 +2168,15 @@ struct HookedSwapChainVTable {
     PFN_SetColorSpace1 origSetColorSpace1 = nullptr;
     PFN_ResizeBuffers1 origResizeBuffers1 = nullptr;
     PFN_SetHDRMetaData origSetHDRMetaData = nullptr;
+
+    // Clean original method addresses resolved from the unmodified module on disk (e.g. dxgi.dll).
+    // Used to break overlay VTable hook recursion (e.g. Steam gameoverlayrenderer64.dll).
+    PFN_Present cleanPresent = nullptr;
+    PFN_ResizeBuffers cleanResizeBuffers = nullptr;
+    PFN_Present1 cleanPresent1 = nullptr;
+    PFN_SetColorSpace1 cleanSetColorSpace1 = nullptr;
+    PFN_ResizeBuffers1 cleanResizeBuffers1 = nullptr;
+    PFN_SetHDRMetaData cleanSetHDRMetaData = nullptr;
 };
 
 struct HookedFactoryVTable {
@@ -2176,28 +2185,200 @@ struct HookedFactoryVTable {
     PFN_CreateSwapChainForHwnd origCreateSwapChainForHwnd = nullptr;
     PFN_CreateSwapChainForCoreWindow origCreateSwapChainForCoreWindow = nullptr;
     PFN_CreateSwapChainForComposition origCreateSwapChainForComposition = nullptr;
+
+    PFN_CreateSwapChain cleanCreateSwapChain = nullptr;
+    PFN_CreateSwapChainForHwnd cleanCreateSwapChainForHwnd = nullptr;
+    PFN_CreateSwapChainForCoreWindow cleanCreateSwapChainForCoreWindow = nullptr;
+    PFN_CreateSwapChainForComposition cleanCreateSwapChainForComposition = nullptr;
 };
 
 static std::mutex g_hookMutex;
-static std::vector<HookedSwapChainVTable> g_scVTables;
-static std::vector<HookedFactoryVTable> g_facVTables;
+static constexpr size_t kMaxHookedVTables = 16;
+static HookedSwapChainVTable g_scVTables[kMaxHookedVTables]{};
+static std::atomic<size_t> g_scVTableCount{0};
+static HookedFactoryVTable g_facVTables[kMaxHookedVTables]{};
+static std::atomic<size_t> g_facVTableCount{0};
+static int g_scVTableSuspendDepth = 0;
+
+static HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* This, UINT SyncInterval, UINT Flags);
+static HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers(IDXGISwapChain* This, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags);
+static HRESULT STDMETHODCALLTYPE Hook_Present1(IDXGISwapChain1* This, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pParams);
+static HRESULT STDMETHODCALLTYPE Hook_SetColorSpace1(IDXGISwapChain3* This, DXGI_COLOR_SPACE_TYPE ColorSpace);
+static HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers1(IDXGISwapChain3* This, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT SwapChainFlags, const UINT* pCreationNodeMask, IUnknown* const* ppPresentQueue);
+static HRESULT STDMETHODCALLTYPE Hook_SetHDRMetaData(IDXGISwapChain4* This, DXGI_HDR_METADATA_TYPE Type, UINT Size, void* pMetaData);
+static void patchSwapChainVTable(IDXGISwapChain4* sc4, const char* tag);
+
+// Temporarily restore SwapChain VTables to clean dxgi.dll pointers during CreateSwapChain* calls so
+// overlays like Steam (gameoverlayrenderer64.dll) that inline-hook whatever address is in the VTable
+// during SwapChain creation see dxgi.dll instead of dv_hook.dll and never build a hook cycle.
+static void setSwapChainVTablesHookedLocked(bool hook) {
+    const size_t n = g_scVTableCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        auto& e = g_scVTables[i];
+        if (!e.vtbl) continue;
+        DWORD oldProt = 0;
+        const size_t span = sizeof(void*) * (kSlotSetHDRMetaData - kSlotPresent + 1);
+        if (VirtualProtect(&e.vtbl[kSlotPresent], span, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            if (hook) {
+                e.vtbl[kSlotPresent]        = reinterpret_cast<void*>(&Hook_Present);
+                e.vtbl[kSlotResizeBuffers]  = reinterpret_cast<void*>(&Hook_ResizeBuffers);
+                e.vtbl[kSlotPresent1]       = reinterpret_cast<void*>(&Hook_Present1);
+                e.vtbl[kSlotSetColorSpace1] = reinterpret_cast<void*>(&Hook_SetColorSpace1);
+                e.vtbl[kSlotResizeBuffers1] = reinterpret_cast<void*>(&Hook_ResizeBuffers1);
+                e.vtbl[kSlotSetHDRMetaData] = reinterpret_cast<void*>(&Hook_SetHDRMetaData);
+            } else {
+                e.vtbl[kSlotPresent]        = reinterpret_cast<void*>(e.cleanPresent ? e.cleanPresent : e.origPresent);
+                e.vtbl[kSlotResizeBuffers]  = reinterpret_cast<void*>(e.cleanResizeBuffers ? e.cleanResizeBuffers : e.origResizeBuffers);
+                e.vtbl[kSlotPresent1]       = reinterpret_cast<void*>(e.cleanPresent1 ? e.cleanPresent1 : e.origPresent1);
+                e.vtbl[kSlotSetColorSpace1] = reinterpret_cast<void*>(e.cleanSetColorSpace1 ? e.cleanSetColorSpace1 : e.origSetColorSpace1);
+                e.vtbl[kSlotResizeBuffers1] = reinterpret_cast<void*>(e.cleanResizeBuffers1 ? e.cleanResizeBuffers1 : e.origResizeBuffers1);
+                e.vtbl[kSlotSetHDRMetaData] = reinterpret_cast<void*>(e.cleanSetHDRMetaData ? e.cleanSetHDRMetaData : e.origSetHDRMetaData);
+            }
+            DWORD dummy = 0;
+            VirtualProtect(&e.vtbl[kSlotPresent], span, oldProt, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), e.vtbl, sizeof(void*) * (kSlotSetHDRMetaData + 1));
+        }
+    }
+}
+
+struct ScopedSuspendScVTables {
+    ScopedSuspendScVTables() {
+        std::lock_guard<std::mutex> lk(g_hookMutex);
+        if (g_scVTableSuspendDepth++ == 0) {
+            setSwapChainVTablesHookedLocked(false);
+        }
+    }
+    ~ScopedSuspendScVTables() {
+        std::lock_guard<std::mutex> lk(g_hookMutex);
+        if (--g_scVTableSuspendDepth == 0) {
+            setSwapChainVTablesHookedLocked(true);
+        }
+    }
+};
+
+struct ScopedRecursionDepth {
+    int& depth;
+    explicit ScopedRecursionDepth(int& d) : depth(d) { ++depth; }
+    ~ScopedRecursionDepth() { --depth; }
+};
+
+// Resolve unmodified VTable slot targets from the on-disk PE image of the module owning `vtbl` (e.g. dxgi.dll).
+static bool resolveCleanVTableSlots(void** vtbl, const size_t* slots, void** outPtrs, size_t count) {
+    for (size_t i = 0; i < count; ++i) outPtrs[i] = nullptr;
+    if (!vtbl || count == 0) return false;
+
+    HMODULE hMod = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(vtbl), &hMod) || !hMod) {
+        return false;
+    }
+
+    wchar_t modPath[MAX_PATH]{};
+    if (GetModuleFileNameW(hMod, modPath, MAX_PATH) == 0) return false;
+
+    HANDLE hFile = CreateFileW(modPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < 512 || fileSize.QuadPart > 64 * 1024 * 1024) {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    std::vector<uint8_t> img(static_cast<size_t>(fileSize.QuadPart));
+    DWORD bytesRead = 0;
+    BOOL readOk = ReadFile(hFile, img.data(), static_cast<DWORD>(img.size()), &bytesRead, nullptr);
+    CloseHandle(hFile);
+    if (!readOk || bytesRead != img.size()) return false;
+
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(img.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+        static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > img.size()) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return false;
+    }
+
+    const uintptr_t modBase = reinterpret_cast<uintptr_t>(hMod);
+    const uintptr_t vtblAddr = reinterpret_cast<uintptr_t>(vtbl);
+    if (vtblAddr < modBase || vtblAddr >= modBase + nt->OptionalHeader.SizeOfImage) {
+        return false;
+    }
+    const uint64_t vtblRva = static_cast<uint64_t>(vtblAddr - modBase);
+
+    const auto* secs = IMAGE_FIRST_SECTION(nt);
+    const WORD numSecs = nt->FileHeader.NumberOfSections;
+    if (reinterpret_cast<const uint8_t*>(secs + numSecs) > img.data() + img.size()) {
+        return false;
+    }
+
+    auto rvaToFileOffset = [&](uint64_t rva, size_t& outOff) -> bool {
+        for (WORD i = 0; i < numSecs; ++i) {
+            const uint64_t va = secs[i].VirtualAddress;
+            const uint64_t rawSz = secs[i].SizeOfRawData;
+            if (rva >= va && rva < va + rawSz) {
+                const uint64_t off = static_cast<uint64_t>(secs[i].PointerToRawData) + (rva - va);
+                if (off + sizeof(uint64_t) <= img.size()) {
+                    outOff = static_cast<size_t>(off);
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    const uint64_t prefBase = nt->OptionalHeader.ImageBase;
+    const uint64_t imgSz = nt->OptionalHeader.SizeOfImage;
+    bool any = false;
+    for (size_t i = 0; i < count; ++i) {
+        size_t fo = 0;
+        if (rvaToFileOffset(vtblRva + slots[i] * sizeof(uint64_t), fo)) {
+            uint64_t rawPtr = 0;
+            std::memcpy(&rawPtr, img.data() + fo, sizeof(rawPtr));
+            if (rawPtr >= prefBase && rawPtr < prefBase + imgSz) {
+                const uint64_t fnRva = rawPtr - prefBase;
+                outPtrs[i] = reinterpret_cast<void*>(modBase + static_cast<uintptr_t>(fnRva));
+                any = true;
+            }
+        }
+    }
+    return any;
+}
+
+template <typename FnT>
+static FnT breakOverlayRecursion(FnT& origSlot, FnT cleanSlot, const char* methodName) {
+    if (cleanSlot) {
+        PVOID prev = InterlockedExchangePointer(reinterpret_cast<PVOID*>(&origSlot), reinterpret_cast<PVOID>(cleanSlot));
+        if (prev != reinterpret_cast<PVOID>(cleanSlot)) {
+            logMsg("[COMPAT] Broke overlay VTable recursion on %s (prev=%p -> clean=%p)",
+                   methodName, prev, reinterpret_cast<void*>(cleanSlot));
+        }
+        return cleanSlot;
+    }
+    return nullptr;
+}
 
 static HookedSwapChainVTable* findScVTable(void* obj) {
     if (!obj) return nullptr;
     void** vtbl = *reinterpret_cast<void***>(obj);
-    for (auto& h : g_scVTables) {
-        if (h.vtbl == vtbl) return &h;
+    const size_t n = g_scVTableCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        if (g_scVTables[i].vtbl == vtbl) return &g_scVTables[i];
     }
-    return g_scVTables.empty() ? nullptr : &g_scVTables[0];
+    return (n > 0) ? &g_scVTables[0] : nullptr;
 }
 
 static HookedFactoryVTable* findFacVTable(void* obj) {
     if (!obj) return nullptr;
     void** vtbl = *reinterpret_cast<void***>(obj);
-    for (auto& h : g_facVTables) {
-        if (h.vtbl == vtbl) return &h;
+    const size_t n = g_facVTableCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        if (g_facVTables[i].vtbl == vtbl) return &g_facVTables[i];
     }
-    return g_facVTables.empty() ? nullptr : &g_facVTables[0];
+    return (n > 0) ? &g_facVTables[0] : nullptr;
 }
 
 static void registerCreatedSwapChain(IUnknown* pDevice, IUnknown* pSwapChain, UINT w, UINT h, DXGI_FORMAT fmt) {
@@ -2222,6 +2403,7 @@ static void registerCreatedSwapChain(IUnknown* pDevice, IUnknown* pSwapChain, UI
         if (q12) st.dx12Queue = q12;
     }
 
+    patchSwapChainVTable(sc4.Get(), "CreatedSwapChain");
     logMsg("Tracked new SwapChain %p (%ux%u fmt=%d, dx12Queue=%p)",
            sc4.Get(), w, h, static_cast<int>(fmt), q12);
 }
@@ -2230,8 +2412,21 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateSwapChain(
     IDXGIFactory* This, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain)
 {
     auto* hf = findFacVTable(This);
-    if (!hf || !hf->origCreateSwapChain) return E_FAIL;
-    HRESULT hr = hf->origCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
+    if (!hf) return E_FAIL;
+    static thread_local int tls_depth = 0;
+    if (tls_depth > 0) {
+        auto clean = breakOverlayRecursion(hf->origCreateSwapChain, hf->cleanCreateSwapChain, "CreateSwapChain");
+        return clean ? clean(This, pDevice, pDesc, ppSwapChain) : E_FAIL;
+    }
+    auto orig = reinterpret_cast<PFN_CreateSwapChain>(InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID*>(&hf->origCreateSwapChain), nullptr, nullptr));
+    if (!orig) return E_FAIL;
+    ScopedRecursionDepth guard(tls_depth);
+    HRESULT hr;
+    {
+        ScopedSuspendScVTables suspendGuard;
+        hr = orig(This, pDevice, pDesc, ppSwapChain);
+    }
     if (!tls_inInternal && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDesc) {
         registerCreatedSwapChain(pDevice, *ppSwapChain,
                                  pDesc->BufferDesc.Width, pDesc->BufferDesc.Height, pDesc->BufferDesc.Format);
@@ -2245,8 +2440,21 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateSwapChainForHwnd(
     IDXGIOutput* pRestrict, IDXGISwapChain1** ppSwapChain)
 {
     auto* hf = findFacVTable(This);
-    if (!hf || !hf->origCreateSwapChainForHwnd) return E_FAIL;
-    HRESULT hr = hf->origCreateSwapChainForHwnd(This, pDevice, hWnd, pDesc, pFsDesc, pRestrict, ppSwapChain);
+    if (!hf) return E_FAIL;
+    static thread_local int tls_depth = 0;
+    if (tls_depth > 0) {
+        auto clean = breakOverlayRecursion(hf->origCreateSwapChainForHwnd, hf->cleanCreateSwapChainForHwnd, "CreateSwapChainForHwnd");
+        return clean ? clean(This, pDevice, hWnd, pDesc, pFsDesc, pRestrict, ppSwapChain) : E_FAIL;
+    }
+    auto orig = reinterpret_cast<PFN_CreateSwapChainForHwnd>(InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID*>(&hf->origCreateSwapChainForHwnd), nullptr, nullptr));
+    if (!orig) return E_FAIL;
+    ScopedRecursionDepth guard(tls_depth);
+    HRESULT hr;
+    {
+        ScopedSuspendScVTables suspendGuard;
+        hr = orig(This, pDevice, hWnd, pDesc, pFsDesc, pRestrict, ppSwapChain);
+    }
     if (!tls_inInternal && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDesc) {
         registerCreatedSwapChain(pDevice, *ppSwapChain, pDesc->Width, pDesc->Height, pDesc->Format);
     }
@@ -2258,8 +2466,21 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateSwapChainForCoreWindow(
     const DXGI_SWAP_CHAIN_DESC1* pDesc, IDXGIOutput* pRestrict, IDXGISwapChain1** ppSwapChain)
 {
     auto* hf = findFacVTable(This);
-    if (!hf || !hf->origCreateSwapChainForCoreWindow) return E_FAIL;
-    HRESULT hr = hf->origCreateSwapChainForCoreWindow(This, pDevice, pWindow, pDesc, pRestrict, ppSwapChain);
+    if (!hf) return E_FAIL;
+    static thread_local int tls_depth = 0;
+    if (tls_depth > 0) {
+        auto clean = breakOverlayRecursion(hf->origCreateSwapChainForCoreWindow, hf->cleanCreateSwapChainForCoreWindow, "CreateSwapChainForCoreWindow");
+        return clean ? clean(This, pDevice, pWindow, pDesc, pRestrict, ppSwapChain) : E_FAIL;
+    }
+    auto orig = reinterpret_cast<PFN_CreateSwapChainForCoreWindow>(InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID*>(&hf->origCreateSwapChainForCoreWindow), nullptr, nullptr));
+    if (!orig) return E_FAIL;
+    ScopedRecursionDepth guard(tls_depth);
+    HRESULT hr;
+    {
+        ScopedSuspendScVTables suspendGuard;
+        hr = orig(This, pDevice, pWindow, pDesc, pRestrict, ppSwapChain);
+    }
     if (!tls_inInternal && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDesc) {
         registerCreatedSwapChain(pDevice, *ppSwapChain, pDesc->Width, pDesc->Height, pDesc->Format);
     }
@@ -2271,8 +2492,21 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateSwapChainForComposition(
     const DXGI_SWAP_CHAIN_DESC1* pDesc, IDXGIOutput* pRestrict, IDXGISwapChain1** ppSwapChain)
 {
     auto* hf = findFacVTable(This);
-    if (!hf || !hf->origCreateSwapChainForComposition) return E_FAIL;
-    HRESULT hr = hf->origCreateSwapChainForComposition(This, pDevice, pDesc, pRestrict, ppSwapChain);
+    if (!hf) return E_FAIL;
+    static thread_local int tls_depth = 0;
+    if (tls_depth > 0) {
+        auto clean = breakOverlayRecursion(hf->origCreateSwapChainForComposition, hf->cleanCreateSwapChainForComposition, "CreateSwapChainForComposition");
+        return clean ? clean(This, pDevice, pDesc, pRestrict, ppSwapChain) : E_FAIL;
+    }
+    auto orig = reinterpret_cast<PFN_CreateSwapChainForComposition>(InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID*>(&hf->origCreateSwapChainForComposition), nullptr, nullptr));
+    if (!orig) return E_FAIL;
+    ScopedRecursionDepth guard(tls_depth);
+    HRESULT hr;
+    {
+        ScopedSuspendScVTables suspendGuard;
+        hr = orig(This, pDevice, pDesc, pRestrict, ppSwapChain);
+    }
     if (!tls_inInternal && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDesc) {
         registerCreatedSwapChain(pDevice, *ppSwapChain, pDesc->Width, pDesc->Height, pDesc->Format);
     }
@@ -2296,9 +2530,18 @@ static HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers(
     IDXGISwapChain* This, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags)
 {
     auto* hv = findScVTable(This);
-    if (!hv || !hv->origResizeBuffers) return E_FAIL;
+    if (!hv) return E_FAIL;
+    static thread_local int tls_depth = 0;
+    if (tls_depth > 0) {
+        auto clean = breakOverlayRecursion(hv->origResizeBuffers, hv->cleanResizeBuffers, "ResizeBuffers");
+        return clean ? clean(This, BufferCount, Width, Height, NewFormat, SwapChainFlags) : E_FAIL;
+    }
+    auto orig = reinterpret_cast<PFN_ResizeBuffers>(InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID*>(&hv->origResizeBuffers), nullptr, nullptr));
+    if (!orig) return E_FAIL;
+    ScopedRecursionDepth guard(tls_depth);
     if (!tls_inInternal) onBeforeResize(This);
-    HRESULT hr = hv->origResizeBuffers(This, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+    HRESULT hr = orig(This, BufferCount, Width, Height, NewFormat, SwapChainFlags);
     if (!tls_inInternal) {
         logMsg("ResizeBuffers(%p, count=%u, %ux%u, fmt=%d, flags=0x%X) -> 0x%08lX",
                This, BufferCount, Width, Height, static_cast<int>(NewFormat), SwapChainFlags, hr);
@@ -2311,9 +2554,18 @@ static HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers1(
     UINT SwapChainFlags, const UINT* pCreationNodeMask, IUnknown* const* ppPresentQueue)
 {
     auto* hv = findScVTable(This);
-    if (!hv || !hv->origResizeBuffers1) return E_FAIL;
+    if (!hv) return E_FAIL;
+    static thread_local int tls_depth = 0;
+    if (tls_depth > 0) {
+        auto clean = breakOverlayRecursion(hv->origResizeBuffers1, hv->cleanResizeBuffers1, "ResizeBuffers1");
+        return clean ? clean(This, BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, ppPresentQueue) : E_FAIL;
+    }
+    auto orig = reinterpret_cast<PFN_ResizeBuffers1>(InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID*>(&hv->origResizeBuffers1), nullptr, nullptr));
+    if (!orig) return E_FAIL;
+    ScopedRecursionDepth guard(tls_depth);
     if (!tls_inInternal) onBeforeResize(This);
-    HRESULT hr = hv->origResizeBuffers1(This, BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
+    HRESULT hr = orig(This, BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
     if (!tls_inInternal) {
         logMsg("ResizeBuffers1(%p, count=%u, %ux%u, fmt=%d, flags=0x%X) -> 0x%08lX",
                This, BufferCount, Width, Height, static_cast<int>(Format), SwapChainFlags, hr);
@@ -2325,8 +2577,17 @@ static HRESULT STDMETHODCALLTYPE Hook_SetHDRMetaData(
     IDXGISwapChain4* This, DXGI_HDR_METADATA_TYPE Type, UINT Size, void* pMetaData)
 {
     auto* hv = findScVTable(This);
-    if (!hv || !hv->origSetHDRMetaData) return E_FAIL;
-    if (tls_inInternal) return hv->origSetHDRMetaData(This, Type, Size, pMetaData);
+    if (!hv) return E_FAIL;
+    static thread_local int tls_depth = 0;
+    if (tls_depth > 0) {
+        auto clean = breakOverlayRecursion(hv->origSetHDRMetaData, hv->cleanSetHDRMetaData, "SetHDRMetaData");
+        return clean ? clean(This, Type, Size, pMetaData) : E_FAIL;
+    }
+    auto orig = reinterpret_cast<PFN_SetHDRMetaData>(InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID*>(&hv->origSetHDRMetaData), nullptr, nullptr));
+    if (!orig) return E_FAIL;
+    ScopedRecursionDepth guard(tls_depth);
+    if (tls_inInternal) return orig(This, Type, Size, pMetaData);
 
     if (Type == DXGI_HDR_METADATA_TYPE_HDR10 && pMetaData && Size >= sizeof(DXGI_HDR_METADATA_HDR10)) {
         const auto* gm = reinterpret_cast<const DXGI_HDR_METADATA_HDR10*>(pMetaData);
@@ -2345,7 +2606,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetHDRMetaData(
                gm->MaxFrameAverageLightLevel);
 
         DXGI_HDR_METADATA_HDR10 tpl = makeDvSystemTemplate();
-        HRESULT hr = hv->origSetHDRMetaData(This, DXGI_HDR_METADATA_TYPE_HDR10, sizeof(tpl), &tpl);
+        HRESULT hr = orig(This, DXGI_HDR_METADATA_TYPE_HDR10, sizeof(tpl), &tpl);
         logMsg("  -> origSetHDRMetaData(DV template) HRESULT=0x%08lX", hr);
         return hr;
     }
@@ -2353,7 +2614,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetHDRMetaData(
     if (Type == DXGI_HDR_METADATA_TYPE_HDR10PLUS) {
         logMsg("SetHDRMetaData(HDR10PLUS, sz=%u) intercepted on %p -> DV template (1022/938)", Size, This);
         DXGI_HDR_METADATA_HDR10 tpl = makeDvSystemTemplate();
-        return hv->origSetHDRMetaData(This, DXGI_HDR_METADATA_TYPE_HDR10, sizeof(tpl), &tpl);
+        return orig(This, DXGI_HDR_METADATA_TYPE_HDR10, sizeof(tpl), &tpl);
     }
 
     if (Type == DXGI_HDR_METADATA_TYPE_NONE) {
@@ -2366,21 +2627,30 @@ static HRESULT STDMETHODCALLTYPE Hook_SetHDRMetaData(
         logMsg("SetHDRMetaData(NONE, inHdr=%d) on %p", inHdr ? 1 : 0, This);
         if (inHdr) {
             DXGI_HDR_METADATA_HDR10 tpl = makeDvSystemTemplate();
-            return hv->origSetHDRMetaData(This, DXGI_HDR_METADATA_TYPE_HDR10, sizeof(tpl), &tpl);
+            return orig(This, DXGI_HDR_METADATA_TYPE_HDR10, sizeof(tpl), &tpl);
         }
     }
 
-    return hv->origSetHDRMetaData(This, Type, Size, pMetaData);
+    return orig(This, Type, Size, pMetaData);
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetColorSpace1(
     IDXGISwapChain3* This, DXGI_COLOR_SPACE_TYPE ColorSpace)
 {
     auto* hv = findScVTable(This);
-    if (!hv || !hv->origSetColorSpace1) return E_FAIL;
-    if (tls_inInternal) return hv->origSetColorSpace1(This, ColorSpace);
+    if (!hv) return E_FAIL;
+    static thread_local int tls_depth = 0;
+    if (tls_depth > 0) {
+        auto clean = breakOverlayRecursion(hv->origSetColorSpace1, hv->cleanSetColorSpace1, "SetColorSpace1");
+        return clean ? clean(This, ColorSpace) : E_FAIL;
+    }
+    auto orig = reinterpret_cast<PFN_SetColorSpace1>(InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID*>(&hv->origSetColorSpace1), nullptr, nullptr));
+    if (!orig) return E_FAIL;
+    ScopedRecursionDepth guard(tls_depth);
+    if (tls_inInternal) return orig(This, ColorSpace);
 
-    HRESULT hr = hv->origSetColorSpace1(This, ColorSpace);
+    HRESULT hr = orig(This, ColorSpace);
     logMsg("SetColorSpace1(%d) on %p -> HRESULT=0x%08lX", static_cast<int>(ColorSpace), This, hr);
 
     if (SUCCEEDED(hr)) {
@@ -2391,9 +2661,10 @@ static HRESULT STDMETHODCALLTYPE Hook_SetColorSpace1(
         }
         if (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
             ColorSpace == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020) {
-            if (hv->origSetHDRMetaData) {
+            PFN_SetHDRMetaData metaFn = hv->cleanSetHDRMetaData ? hv->cleanSetHDRMetaData : hv->origSetHDRMetaData;
+            if (metaFn) {
                 DXGI_HDR_METADATA_HDR10 tpl = makeDvSystemTemplate();
-                HRESULT hrMeta = hv->origSetHDRMetaData(sc4, DXGI_HDR_METADATA_TYPE_HDR10, sizeof(tpl), &tpl);
+                HRESULT hrMeta = metaFn(sc4, DXGI_HDR_METADATA_TYPE_HDR10, sizeof(tpl), &tpl);
                 {
                     std::lock_guard<std::mutex> lk(g_stateMutex);
                     getOrCreateStateLocked(sc4).templateApplied = SUCCEEDED(hrMeta);
@@ -2407,27 +2678,47 @@ static HRESULT STDMETHODCALLTYPE Hook_SetColorSpace1(
 
 static HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* This, UINT SyncInterval, UINT Flags) {
     auto* hv = findScVTable(This);
-    if (!hv || !hv->origPresent) return E_FAIL;
+    if (!hv) return E_FAIL;
+    static thread_local int tls_depth = 0;
+    if (tls_depth > 0) {
+        auto clean = breakOverlayRecursion(hv->origPresent, hv->cleanPresent, "Present");
+        return clean ? clean(This, SyncInterval, Flags) : E_FAIL;
+    }
+    auto orig = reinterpret_cast<PFN_Present>(InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID*>(&hv->origPresent), nullptr, nullptr));
+    if (!orig) return E_FAIL;
+    ScopedRecursionDepth guard(tls_depth);
     if (!tls_inInternal) runToneMapperIfActive(This);
-    return hv->origPresent(This, SyncInterval, Flags);
+    return orig(This, SyncInterval, Flags);
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_Present1(
     IDXGISwapChain1* This, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pParams)
 {
     auto* hv = findScVTable(This);
-    if (!hv || !hv->origPresent1) return E_FAIL;
+    if (!hv) return E_FAIL;
+    static thread_local int tls_depth = 0;
+    if (tls_depth > 0) {
+        auto clean = breakOverlayRecursion(hv->origPresent1, hv->cleanPresent1, "Present1");
+        return clean ? clean(This, SyncInterval, PresentFlags, pParams) : E_FAIL;
+    }
+    auto orig = reinterpret_cast<PFN_Present1>(InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID*>(&hv->origPresent1), nullptr, nullptr));
+    if (!orig) return E_FAIL;
+    ScopedRecursionDepth guard(tls_depth);
     if (!tls_inInternal) runToneMapperIfActive(This);
-    return hv->origPresent1(This, SyncInterval, PresentFlags, pParams);
+    return orig(This, SyncInterval, PresentFlags, pParams);
 }
 
 static void patchFactoryVTable(IDXGIFactory2* fac, const char* tag) {
     if (!fac) return;
     void** vtbl = *reinterpret_cast<void***>(fac);
     std::lock_guard<std::mutex> lk(g_hookMutex);
-    for (const auto& e : g_facVTables) {
-        if (e.vtbl == vtbl) return;
+    const size_t curCount = g_facVTableCount.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < curCount; ++i) {
+        if (g_facVTables[i].vtbl == vtbl) return;
     }
+    if (curCount >= kMaxHookedVTables) return;
 
     HookedFactoryVTable entry{};
     entry.vtbl = vtbl;
@@ -2435,7 +2726,20 @@ static void patchFactoryVTable(IDXGIFactory2* fac, const char* tag) {
     entry.origCreateSwapChainForHwnd = reinterpret_cast<PFN_CreateSwapChainForHwnd>(vtbl[kFactorySlotCreateSwapChainForHwnd]);
     entry.origCreateSwapChainForCoreWindow = reinterpret_cast<PFN_CreateSwapChainForCoreWindow>(vtbl[kFactorySlotCreateSwapChainForCoreWindow]);
     entry.origCreateSwapChainForComposition = reinterpret_cast<PFN_CreateSwapChainForComposition>(vtbl[kFactorySlotCreateSwapChainForComposition]);
-    g_facVTables.push_back(entry);
+
+    const size_t facSlots[4] = {
+        kFactorySlotCreateSwapChain, kFactorySlotCreateSwapChainForHwnd,
+        kFactorySlotCreateSwapChainForCoreWindow, kFactorySlotCreateSwapChainForComposition
+    };
+    void* cleanFac[4]{};
+    if (resolveCleanVTableSlots(vtbl, facSlots, cleanFac, 4)) {
+        entry.cleanCreateSwapChain = reinterpret_cast<PFN_CreateSwapChain>(cleanFac[0]);
+        entry.cleanCreateSwapChainForHwnd = reinterpret_cast<PFN_CreateSwapChainForHwnd>(cleanFac[1]);
+        entry.cleanCreateSwapChainForCoreWindow = reinterpret_cast<PFN_CreateSwapChainForCoreWindow>(cleanFac[2]);
+        entry.cleanCreateSwapChainForComposition = reinterpret_cast<PFN_CreateSwapChainForComposition>(cleanFac[3]);
+    }
+    g_facVTables[curCount] = entry;
+    g_facVTableCount.store(curCount + 1, std::memory_order_release);
 
     DWORD oldProt = 0;
     const size_t span = sizeof(void*) * (kFactorySlotCreateSwapChainForComposition - kFactorySlotCreateSwapChain + 1);
@@ -2447,7 +2751,7 @@ static void patchFactoryVTable(IDXGIFactory2* fac, const char* tag) {
         DWORD dummy = 0;
         VirtualProtect(&vtbl[kFactorySlotCreateSwapChain], span, oldProt, &dummy);
         FlushInstructionCache(GetCurrentProcess(), vtbl, sizeof(void*) * (kFactorySlotCreateSwapChainForComposition + 1));
-        logMsg("Hooked IDXGIFactory2 vtable %p (%s)", vtbl, tag);
+        logMsg("Hooked IDXGIFactory2 vtable %p (%s, cleanResolve=%d)", vtbl, tag, cleanFac[0] ? 1 : 0);
     }
 }
 
@@ -2455,9 +2759,11 @@ static void patchSwapChainVTable(IDXGISwapChain4* sc4, const char* tag) {
     if (!sc4) return;
     void** vtbl = *reinterpret_cast<void***>(sc4);
     std::lock_guard<std::mutex> lk(g_hookMutex);
-    for (const auto& e : g_scVTables) {
-        if (e.vtbl == vtbl) return;
+    const size_t curCount = g_scVTableCount.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < curCount; ++i) {
+        if (g_scVTables[i].vtbl == vtbl) return;
     }
+    if (curCount >= kMaxHookedVTables) return;
 
     HookedSwapChainVTable entry{};
     entry.vtbl = vtbl;
@@ -2467,7 +2773,22 @@ static void patchSwapChainVTable(IDXGISwapChain4* sc4, const char* tag) {
     entry.origSetColorSpace1 = reinterpret_cast<PFN_SetColorSpace1>(vtbl[kSlotSetColorSpace1]);
     entry.origResizeBuffers1 = reinterpret_cast<PFN_ResizeBuffers1>(vtbl[kSlotResizeBuffers1]);
     entry.origSetHDRMetaData = reinterpret_cast<PFN_SetHDRMetaData>(vtbl[kSlotSetHDRMetaData]);
-    g_scVTables.push_back(entry);
+
+    const size_t scSlots[6] = {
+        kSlotPresent, kSlotResizeBuffers, kSlotPresent1,
+        kSlotSetColorSpace1, kSlotResizeBuffers1, kSlotSetHDRMetaData
+    };
+    void* cleanSc[6]{};
+    if (resolveCleanVTableSlots(vtbl, scSlots, cleanSc, 6)) {
+        entry.cleanPresent = reinterpret_cast<PFN_Present>(cleanSc[0]);
+        entry.cleanResizeBuffers = reinterpret_cast<PFN_ResizeBuffers>(cleanSc[1]);
+        entry.cleanPresent1 = reinterpret_cast<PFN_Present1>(cleanSc[2]);
+        entry.cleanSetColorSpace1 = reinterpret_cast<PFN_SetColorSpace1>(cleanSc[3]);
+        entry.cleanResizeBuffers1 = reinterpret_cast<PFN_ResizeBuffers1>(cleanSc[4]);
+        entry.cleanSetHDRMetaData = reinterpret_cast<PFN_SetHDRMetaData>(cleanSc[5]);
+    }
+    g_scVTables[curCount] = entry;
+    g_scVTableCount.store(curCount + 1, std::memory_order_release);
 
     DWORD oldProt = 0;
     const size_t span = sizeof(void*) * (kSlotSetHDRMetaData - kSlotPresent + 1);
@@ -2481,7 +2802,7 @@ static void patchSwapChainVTable(IDXGISwapChain4* sc4, const char* tag) {
         DWORD dummy = 0;
         VirtualProtect(&vtbl[kSlotPresent], span, oldProt, &dummy);
         FlushInstructionCache(GetCurrentProcess(), vtbl, sizeof(void*) * (kSlotSetHDRMetaData + 1));
-        logMsg("Hooked IDXGISwapChain4 vtable %p (%s)", vtbl, tag);
+        logMsg("Hooked IDXGISwapChain4 vtable %p (%s, cleanResolve=%d)", vtbl, tag, cleanSc[0] ? 1 : 0);
     }
 }
 
@@ -2772,6 +3093,7 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
 
     bool patched = false;
     const char* failReason = "VirtualProtect failed";
+    DWORD failErr = 0;
 
     // Fail-safe thread suspension: enumerate, open, suspend, and verify RIP for EVERY live sibling thread.
     // If any step cannot confirm all sibling threads are safely outside [target, target+14), skip patching.
@@ -2782,6 +3104,7 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap == INVALID_HANDLE_VALUE) {
             failReason = "thread snapshot failed";
+            failErr = GetLastError();
             Sleep(1);
             continue;
         }
@@ -2796,17 +3119,22 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
                                             FALSE, te.th32ThreadID);
                     if (hTh) {
                         threadHandles.push_back(hTh);
-                    } else if (GetLastError() != ERROR_INVALID_PARAMETER) {
-                        // ERROR_INVALID_PARAMETER means the thread already exited; any other error aborts safely.
-                        enumOk = false;
-                        failReason = "OpenThread failed";
-                        break;
+                    } else {
+                        DWORD e = GetLastError();
+                        if (e != ERROR_INVALID_PARAMETER) {
+                            // ERROR_INVALID_PARAMETER means the thread already exited; any other error aborts safely.
+                            enumOk = false;
+                            failReason = "OpenThread failed";
+                            failErr = e;
+                            break;
+                        }
                     }
                 }
             } while (Thread32Next(snap, &te));
         } else {
             enumOk = false;
             failReason = "Thread32First failed";
+            failErr = GetLastError();
         }
         CloseHandle(snap);
 
@@ -2830,6 +3158,7 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
                 safeToPatch = false;
                 retryable = true;
                 failReason = "SuspendThread failed";
+                failErr = GetLastError();
                 break;
             }
             wasSuspended[i] = true;
@@ -2844,6 +3173,7 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
                 safeToPatch = false;
                 retryable = true;
                 failReason = "GetThreadContext failed";
+                failErr = GetLastError();
                 break;
             }
 
@@ -2852,6 +3182,7 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
                 safeToPatch = false;
                 retryable = true;
                 failReason = "thread RIP in prologue";
+                failErr = 0;
                 break;
             }
         }
@@ -2869,10 +3200,12 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
                     patched = true;
                 } else {
                     failReason = "VirtualProtect failed";
+                    failErr = GetLastError();
                 }
             } else {
                 mismatchDuringPatch = true;
                 failReason = "prologue changed";
+                failErr = 0;
             }
         }
 
@@ -2891,7 +3224,7 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
 
     if (!patched) {
         VirtualFree(tramp, 0, MEM_RELEASE);
-        logMsg("Skipped inline hook for %s at %p (%s)", name, target, failReason);
+        logMsg("Skipped inline hook for %s at %p (%s, err=%lu)", name, target, failReason, failErr);
         return false;
     }
 

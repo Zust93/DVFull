@@ -118,6 +118,7 @@ hotkey_reload_ini = Ctrl+Alt+\
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
 | RTX 5090 | Alienware AW3225QF (4K 240 Hz, 12-bit RGB HDMI 2.1) | Windows 11 24H2 (26100) / NVIDIA `621.47` | *The Witcher 3* | DX12 / PQ10 | Confirmed | DV Dark locked, no launch/Alt+Tab flicker |
 | RTX 5090 | Alienware AW3225QF | Windows 11 24H2 (26100) / NVIDIA `621.47` | *Cyberpunk 2077* | DX12 / PQ10 + DLSS FG | Confirmed | DV Dark locked + native `HDR10+ Gaming` ON on unmodified EDID |
+| RTX 5090 | Alienware AW3225QF | Windows 11 24H2 (26100) / NVIDIA `621.47` | *Baldur's Gate 3* | DX11 & Vulkan (DXGI interop) / PQ10 | Confirmed | DV Dark locked, Steam Overlay compatible, DX11 & DX12 tone-mappers verified |
 | RTX 5090 | Alienware AW3225QF | Windows 11 24H2 (26100) / NVIDIA `621.47` | `dx12_dv_test` | DX12 / PQ10 & scRGB | Confirmed | 70–170 FPS sweep, hardware Hz counter tracks dynamically |
 
 *Tested on the setup above; community reports on other NVIDIA GPUs, 10-bit DisplayPort monitors, and games are welcome via Issues!*
