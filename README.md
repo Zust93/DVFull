@@ -128,7 +128,7 @@ hotkey_reload_ini = Ctrl+Alt+\
 
 - **Primary display assumption:** Automatic DV template and peak-brightness capture queries `NvAPI_DISP_GetGDIPrimaryDisplayId`. In multi-monitor setups, make your Dolby Vision display the Windows Primary monitor (or set `target_peak_nits` manually in `dv_hook.ini`).
 - **One active game at a time:** Shared memory (`Local\DVFull_SharedState_v2`) holds a single active game telemetry/command slot. Running two hooked games simultaneously will share that slot.
-- **Late injection (`Auto-Detect`):** If `dv_hook.dll` attaches after a game has already finished its initial `SetColorSpace1` / `SetHDRMetaData` calls, the initial HDR state may not be detected until the game recreates or updates its swapchain. Use Whitelist mode or `dv_run.exe` for guaranteed early capture.
+- **Late injection (`Auto-Detect`):** If `dv_hook.dll` attaches after a game has already finished its initial `SetColorSpace1` / `SetHDRMetaData` calls, the initial HDR state may not be detected until the game recreates or updates its swapchain. Whitelist mode usually attaches early enough, while `dv_run.exe` provides guaranteed early capture before the game's entry point runs.
 - **Dynamic L1 peak estimation:** Mode `2` samples a `160×90` grid (1 sample per cell) for ~0.15 ms GPU cost — very small specular highlights can fall between sample points.
 - **`dvfull.exe` is a diagnostic CLI:** Subcommands such as `set-dv`, `set-hdr10`, `set-off`, and `watch --enforce` directly modify the display's NVAPI HDR state and are intended for troubleshooting only, not regular gaming use.
 

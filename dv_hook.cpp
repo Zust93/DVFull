@@ -1650,9 +1650,9 @@ struct Dx11ToneMapper {
         std::memcpy(mapped.pData, &params, sizeof(params));
         ctx->Unmap(cb.Get(), 0);
 
-        ComPtr<ID3D11RenderTargetView> oldRtvs[1];
+        ID3D11RenderTargetView* oldRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
         ComPtr<ID3D11DepthStencilView> oldDsv;
-        ctx->OMGetRenderTargets(1, &oldRtvs[0], &oldDsv);
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, &oldDsv);
         ComPtr<ID3D11BlendState> oldBs;
         float oldBlendFactor[4]{};
         UINT oldSampleMask = 0;
@@ -1672,20 +1672,25 @@ struct Dx11ToneMapper {
         ComPtr<ID3D11VertexShader> oldVs;
         ComPtr<ID3D11PixelShader> oldPs;
         ComPtr<ID3D11ComputeShader> oldCs;
-        ctx->VSGetShader(&oldVs, nullptr, nullptr);
-        ctx->PSGetShader(&oldPs, nullptr, nullptr);
-        ctx->CSGetShader(&oldCs, nullptr, nullptr);
+        ID3D11ClassInstance* oldVsCI[256]{};
+        ID3D11ClassInstance* oldPsCI[256]{};
+        ID3D11ClassInstance* oldCsCI[256]{};
+        UINT oldVsCICount = 256, oldPsCICount = 256, oldCsCICount = 256;
+        ctx->VSGetShader(&oldVs, oldVsCI, &oldVsCICount);
+        ctx->PSGetShader(&oldPs, oldPsCI, &oldPsCICount);
+        ctx->CSGetShader(&oldCs, oldCsCI, &oldCsCICount);
         ComPtr<ID3D11Buffer> oldPsCb, oldCsCb;
         ctx->PSGetConstantBuffers(0, 1, &oldPsCb);
         ctx->CSGetConstantBuffers(0, 1, &oldCsCb);
-        ComPtr<ID3D11ShaderResourceView> oldPsSrvs[2], oldCsSrvs[1];
-        ctx->PSGetShaderResources(0, 2, &oldPsSrvs[0]);
-        ctx->CSGetShaderResources(0, 1, &oldCsSrvs[0]);
-        ComPtr<ID3D11UnorderedAccessView> oldCsUavs[1];
-        ctx->CSGetUnorderedAccessViews(0, 1, &oldCsUavs[0]);
+        ID3D11ShaderResourceView* oldPsSrvs[2]{};
+        ID3D11ShaderResourceView* oldCsSrvs[1]{};
+        ctx->PSGetShaderResources(0, 2, oldPsSrvs);
+        ctx->CSGetShaderResources(0, 1, oldCsSrvs);
+        ID3D11UnorderedAccessView* oldCsUavs[1]{};
+        ctx->CSGetUnorderedAccessViews(0, 1, oldCsUavs);
 
-        ID3D11RenderTargetView* nullRtv = nullptr;
-        ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+        ID3D11RenderTargetView* nullRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRtvs, nullptr);
         ctx->CopyResource(copyTex.Get(), bb.Get());
 
         if (params.mode == 2u) {
@@ -1730,27 +1735,31 @@ struct Dx11ToneMapper {
         ID3D11ShaderResourceView* nullSrvs[2]{nullptr, nullptr};
         ctx->PSSetShaderResources(0, 2, nullSrvs);
         ctx->CSSetShaderResources(0, 1, nullSrvs);
-        ID3D11RenderTargetView* restoreRtv[] = {oldRtvs[0].Get()};
-        ctx->OMSetRenderTargets(1, restoreRtv, oldDsv.Get());
+        ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, oldDsv.Get());
         ctx->OMSetBlendState(oldBs.Get(), oldBlendFactor, oldSampleMask);
         ctx->OMSetDepthStencilState(oldDss.Get(), oldStencilRef);
         ctx->RSSetState(oldRs.Get());
-        if (oldVpCount > 0) ctx->RSSetViewports(oldVpCount, oldVps);
+        ctx->RSSetViewports(oldVpCount, oldVps);
         ctx->IASetPrimitiveTopology(oldTopo);
         ctx->IASetInputLayout(oldIL.Get());
-        ctx->VSSetShader(oldVs.Get(), nullptr, 0);
-        ctx->PSSetShader(oldPs.Get(), nullptr, 0);
-        ctx->CSSetShader(oldCs.Get(), nullptr, 0);
+        ctx->VSSetShader(oldVs.Get(), oldVsCI, oldVsCICount);
+        ctx->PSSetShader(oldPs.Get(), oldPsCI, oldPsCICount);
+        ctx->CSSetShader(oldCs.Get(), oldCsCI, oldCsCICount);
         ID3D11Buffer* rPsCb[] = {oldPsCb.Get()};
         ID3D11Buffer* rCsCb[] = {oldCsCb.Get()};
         ctx->PSSetConstantBuffers(0, 1, rPsCb);
         ctx->CSSetConstantBuffers(0, 1, rCsCb);
-        ID3D11ShaderResourceView* rPsSrvs[] = {oldPsSrvs[0].Get(), oldPsSrvs[1].Get()};
-        ID3D11ShaderResourceView* rCsSrvs[] = {oldCsSrvs[0].Get()};
-        ctx->PSSetShaderResources(0, 2, rPsSrvs);
-        ctx->CSSetShaderResources(0, 1, rCsSrvs);
-        ID3D11UnorderedAccessView* rCsUavs[] = {oldCsUavs[0].Get()};
-        ctx->CSSetUnorderedAccessViews(0, 1, rCsUavs, nullptr);
+        ctx->PSSetShaderResources(0, 2, oldPsSrvs);
+        ctx->CSSetShaderResources(0, 1, oldCsSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, oldCsUavs, nullptr);
+
+        for (auto*& p : oldRtvs)   { if (p) { p->Release(); p = nullptr; } }
+        for (auto*& p : oldPsSrvs) { if (p) { p->Release(); p = nullptr; } }
+        for (auto*& p : oldCsSrvs) { if (p) { p->Release(); p = nullptr; } }
+        for (auto*& p : oldCsUavs) { if (p) { p->Release(); p = nullptr; } }
+        for (UINT i = 0; i < oldVsCICount; ++i) { if (oldVsCI[i]) oldVsCI[i]->Release(); }
+        for (UINT i = 0; i < oldPsCICount; ++i) { if (oldPsCI[i]) oldPsCI[i]->Release(); }
+        for (UINT i = 0; i < oldCsCICount; ++i) { if (oldCsCI[i]) oldCsCI[i]->Release(); }
     }
 };
 
@@ -2762,51 +2771,93 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
     const uintptr_t targetEnd = targetStart + 14;
 
     bool patched = false;
-    bool busyCollision = false;
-    bool mismatchDuringPatch = false;
+    const char* failReason = "VirtualProtect failed";
 
-    // Suspend sibling threads (allocating handles BEFORE freezing anything to avoid heap-lock deadlocks)
-    // and verify no thread RIP is inside [target, target+14) before writing the 14-byte jump.
+    // Fail-safe thread suspension: enumerate, open, suspend, and verify RIP for EVERY live sibling thread.
+    // If any step cannot confirm all sibling threads are safely outside [target, target+14), skip patching.
     for (int attempt = 0; attempt < 5 && !patched; ++attempt) {
         std::vector<HANDLE> threadHandles;
         std::vector<bool> wasSuspended;
 
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap != INVALID_HANDLE_VALUE) {
-            THREADENTRY32 te{};
-            te.dwSize = sizeof(te);
-            if (Thread32First(snap, &te)) {
-                do {
-                    if (te.th32OwnerProcessID == curPid && te.th32ThreadID != curTid) {
-                        HANDLE hTh = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
-                        if (hTh) {
-                            threadHandles.push_back(hTh);
-                        }
-                    }
-                } while (Thread32Next(snap, &te));
-            }
-            CloseHandle(snap);
+        if (snap == INVALID_HANDLE_VALUE) {
+            failReason = "thread snapshot failed";
+            Sleep(1);
+            continue;
         }
-        wasSuspended.assign(threadHandles.size(), false);
 
-        // No heap allocations or logging while sibling threads are suspended!
-        bool ripInsidePatch = false;
-        for (size_t i = 0; i < threadHandles.size(); ++i) {
-            if (SuspendThread(threadHandles[i]) != static_cast<DWORD>(-1)) {
-                wasSuspended[i] = true;
-                CONTEXT ctx{};
-                ctx.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(threadHandles[i], &ctx)) {
-                    uintptr_t rip = static_cast<uintptr_t>(ctx.Rip);
-                    if (rip >= targetStart && rip < targetEnd) {
-                        ripInsidePatch = true;
+        bool enumOk = true;
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID == curPid && te.th32ThreadID != curTid) {
+                    HANDLE hTh = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
+                                            FALSE, te.th32ThreadID);
+                    if (hTh) {
+                        threadHandles.push_back(hTh);
+                    } else if (GetLastError() != ERROR_INVALID_PARAMETER) {
+                        // ERROR_INVALID_PARAMETER means the thread already exited; any other error aborts safely.
+                        enumOk = false;
+                        failReason = "OpenThread failed";
                         break;
                     }
                 }
+            } while (Thread32Next(snap, &te));
+        } else {
+            enumOk = false;
+            failReason = "Thread32First failed";
+        }
+        CloseHandle(snap);
+
+        if (!enumOk) {
+            for (HANDLE h : threadHandles) CloseHandle(h);
+            Sleep(1);
+            continue;
+        }
+
+        wasSuspended.assign(threadHandles.size(), false);
+
+        // No heap allocations or logging while sibling threads are suspended!
+        bool safeToPatch = true;
+        bool retryable = false;
+        for (size_t i = 0; i < threadHandles.size(); ++i) {
+            if (SuspendThread(threadHandles[i]) == static_cast<DWORD>(-1)) {
+                DWORD ec = STILL_ACTIVE;
+                if (GetExitCodeThread(threadHandles[i], &ec) && ec != STILL_ACTIVE) {
+                    continue;  // Thread exited cleanly between OpenThread and SuspendThread
+                }
+                safeToPatch = false;
+                retryable = true;
+                failReason = "SuspendThread failed";
+                break;
+            }
+            wasSuspended[i] = true;
+
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_CONTROL;
+            if (!GetThreadContext(threadHandles[i], &ctx)) {
+                DWORD ec = STILL_ACTIVE;
+                if (GetExitCodeThread(threadHandles[i], &ec) && ec != STILL_ACTIVE) {
+                    continue;
+                }
+                safeToPatch = false;
+                retryable = true;
+                failReason = "GetThreadContext failed";
+                break;
+            }
+
+            uintptr_t rip = static_cast<uintptr_t>(ctx.Rip);
+            if (rip >= targetStart && rip < targetEnd) {
+                safeToPatch = false;
+                retryable = true;
+                failReason = "thread RIP in prologue";
+                break;
             }
         }
 
-        if (!ripInsidePatch) {
+        bool mismatchDuringPatch = false;
+        if (safeToPatch) {
             if (std::memcmp(target, expected, 14) == 0) {
                 DWORD oldProt = 0;
                 if (VirtualProtect(target, 14, PAGE_EXECUTE_READWRITE, &oldProt)) {
@@ -2816,12 +2867,13 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
                     VirtualProtect(target, 14, oldProt, &dummy);
                     FlushInstructionCache(GetCurrentProcess(), target, 14);
                     patched = true;
+                } else {
+                    failReason = "VirtualProtect failed";
                 }
             } else {
                 mismatchDuringPatch = true;
+                failReason = "prologue changed";
             }
-        } else {
-            busyCollision = true;
         }
 
         for (size_t i = 0; i < threadHandles.size(); ++i) {
@@ -2830,15 +2882,16 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
         }
 
         if (mismatchDuringPatch) break;
-        if (!patched && ripInsidePatch) {
+        if (!patched && retryable) {
             Sleep(1);
+        } else if (!patched) {
+            break;
         }
     }
 
     if (!patched) {
         VirtualFree(tramp, 0, MEM_RELEASE);
-        logMsg("Skipped inline hook for %s at %p (%s)", name, target,
-               mismatchDuringPatch ? "prologue changed" : (busyCollision ? "thread RIP in prologue" : "VirtualProtect failed"));
+        logMsg("Skipped inline hook for %s at %p (%s)", name, target, failReason);
         return false;
     }
 
