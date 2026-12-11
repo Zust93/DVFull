@@ -126,6 +126,7 @@ hotkey_reload_ini = Ctrl+Alt+\
 
 ## Known Limitations
 
+- **NVIDIA GPUs only (AMD / Intel untested):** Live DV metadata template capture, auto-peak detection, and `HDR10+ Gaming` spoofing rely on `nvapi64.dll`. The core DXGI / DX11 / DX12 hook and tone-mapper layer is vendor-agnostic and skips NVAPI safely if absent, but LLDV lock behavior on AMD Radeon / Intel Arc drivers has not been tested — PRs and test reports for AMD/Intel are welcome.
 - **Primary display assumption:** Automatic DV template and peak-brightness capture queries `NvAPI_DISP_GetGDIPrimaryDisplayId`. In multi-monitor setups, make your Dolby Vision display the Windows Primary monitor (or set `target_peak_nits` manually in `dv_hook.ini`).
 - **One active game at a time:** Shared memory (`Local\DVFull_SharedState_v2`) holds a single active game telemetry/command slot. Running two hooked games simultaneously will share that slot.
 - **Late injection (`Auto-Detect`):** If `dv_hook.dll` attaches after a game has already finished its initial `SetColorSpace1` / `SetHDRMetaData` calls, the initial HDR state may not be detected until the game recreates or updates its swapchain. Whitelist mode usually attaches early enough, while `dv_run.exe` provides guaranteed early capture before the game's entry point runs.
