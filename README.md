@@ -1,6 +1,6 @@
 # DVFull
 
-**Lock Windows 11 Dolby Vision (LLDV) in HDR10 games without breaking hardware G-Sync / VRR — works on both 10-bit (DP/HDMI) and 12-bit (HDMI) outputs, zero third-party dependencies, portable native C++.**
+**Lock Windows 11 Dolby Vision (LLDV) in HDR10 games while preserving hardware G-Sync / VRR — supports both 10-bit (DP/HDMI) and 12-bit (HDMI) outputs, no bundled third-party libraries, portable native C++.**
 
 ## The Problem
 
@@ -10,11 +10,11 @@ On Windows 11 with NVIDIA GPUs and Dolby Vision OLED monitors (such as the **Ali
 
 ## What DVFull Does
 
-- **Locks Dolby Vision (LLDV)** (preserving your current 10-bit or 12-bit RGB output) across DX11 and DX12 HDR10 games (`R10G10B10A2` PQ and `R16G16B16A16F` scRGB) with **zero flicker** on launch and `Alt+Tab`.
-- **Preserves full hardware G-Sync / VRR** (`Hardware: Independent Flip` untouched — no overlay windows, no DWM composition fallback, no virtual displays).
-- **Auto-captures your Windows 11 DV desktop metadata template & display peak brightness** live via NVAPI on startup (no hardcoded monitor assumptions; survives future Windows/driver updates).
-- **Zero-latency Passthrough (`0.00 ms`)** plus optional **Xbox-style GPU Tone-Mapping** (`Static Meta BT.2390` and per-frame `Dynamic L1` scene peak analysis) switchable on the fly.
-- **In-shader Micro-OSD** rendered inside the game's own swapchain pass (no separate overlay window, zero G-Sync impact) + **System Tray daemon (`dv_tray.exe`)** with live status window for a second monitor.
+- **Locks Dolby Vision (LLDV)** (preserving your current 10-bit or 12-bit RGB output) across DX11 and DX12 HDR10 games (`R10G10B10A2` PQ and `R16G16B16A16F` scRGB), eliminating mode-switch flicker on launch and `Alt+Tab` in tested games and drivers.
+- **Preserves hardware G-Sync / VRR** in tested setups by keeping `Hardware: Independent Flip` intact (no overlay windows, no DWM composition fallback, no virtual displays).
+- **Auto-captures your Windows 11 DV desktop metadata template & display peak brightness** live via NVAPI on startup (reads the primary display rather than hardcoding a single monitor).
+- **Zero extra GPU shader pass in Passthrough mode** (only minimal CPU overhead in the `Present` hook), plus optional **Xbox-style GPU Tone-Mapping** (`Static Meta BT.2390` and approximate per-frame `Dynamic L1` scene peak analysis) switchable on the fly.
+- **In-shader Micro-OSD** rendered inside the game's own swapchain pass (no separate overlay window) + **System Tray daemon (`dv_tray.exe`)** with Live Status and Hotkey Settings windows.
 - **Bonus — Software `HDR10+ Gaming` unlock (e.g. Cyberpunk 2077):** optionally spoofs `NV_HDR_CAPABILITIES_V3` (including CTA-861 HDR10+ Gaming VSVDB byte `0x59`) and NVAPI output/colorspace calls so games with native `HDR10+ Gaming` engage their Source-Based Tone Mapping directly into `DV Dark` — on an unmodified EDID.
 
 ---
@@ -26,7 +26,7 @@ On Windows 11 with NVIDIA GPUs and Dolby Vision OLED monitors (such as the **Ali
 - **Use ONLY for single-player / offline HDR games** (e.g. *The Witcher 3*, *Cyberpunk 2077*, *Alan Wake 2*, etc.).
 - **Do NOT add anti-cheat or online multiplayer games** (VAC / CS2, EAC, BattlEye, Vanguard, Ricochet, Javelin, Path of Exile 2, etc.) to `dv_games.txt`.
 - By default, `dv_tray.exe` runs in strict **Whitelist mode** (`Auto-Detect` OFF) and never opens or touches processes not listed in `dv_games.txt`.
-- **Windows SmartScreen / Defender:** Because the release binaries are unsigned and use standard DLL injection APIs, SmartScreen or antivirus heuristics may flag them as a false positive. All official release zips are built transparently from this repository via [GitHub Actions](.github/workflows/release.yml) (with `SHA256SUMS.txt`), or you can inspect the code and build locally in ~10 seconds (instructions below).
+- **Windows SmartScreen / Defender:** Because the release binaries are unsigned and use standard DLL injection APIs, SmartScreen or antivirus heuristics may flag them as a false positive. All official release zips are built transparently from this repository via [GitHub Actions](.github/workflows/release.yml) (with `SHA256SUMS.txt`; CI verifies compilation/packaging on GitHub-hosted runners rather than live GPU tests), or you can inspect the code and build locally in ~10 seconds (instructions below).
 
 ---
 
@@ -38,6 +38,11 @@ On Windows 11 with NVIDIA GPUs and Dolby Vision OLED monitors (such as the **Ali
    - On first run it creates `dv_games.txt` (whitelist) and `dv_hook.ini` next to the `.exe`.
    - Right-click the tray icon → **Edit dv_games.txt** and add the `.exe` names of your single-player HDR games (one per line), then click **Reload Config & Whitelist**.
 4. Launch your game normally — `dv_tray.exe` injects `dv_hook.dll` automatically.
+
+### Injection Modes: `dv_tray.exe` vs `dv_run.exe`
+
+- **`dv_tray.exe` (Whitelist / Auto-Detect):** Convenient background watcher. Whitelist polling (`200 ms`) usually attaches early before swapchain creation; `Auto-Detect` waits until a large DX11/DX12 window appears and may miss the game's very first `SetColorSpace1` / `SetHDRMetaData` transition (toggling HDR off/on in-game or switching fullscreen/borderless recovers it).
+- **`dv_run.exe <path\to\game.exe> [args...]` (Early Injection):** Creates the process suspended, injects and initializes `dv_hook.dll` before the game's entry point runs, and then resumes execution. Prefer `dv_run.exe` if a game initializes HDR too early for `dv_tray.exe` to catch.
 
 ### In-Game Hotkeys (Configurable via Tray Menu or `dv_hook.ini`)
 
@@ -57,9 +62,9 @@ Manual `dv_hook.ini` syntax: `[Ctrl+][Alt+][Shift+][Win+]<Key>` (case-insensitiv
 
 | Mode | Name | GPU Overhead | When to Use |
 | :---: | :--- | :---: | :--- |
-| **`0`** | **Passthrough** *(default)* | **`0.00 ms`** | Best for most games & monitors whose DV Dark engine already rolls off cleanly (e.g. AW3225QF DM v4 up to ~1000–1200 nits) or games calibrated to your panel peak. Shader is completely skipped once the 3s toast fades. |
+| **`0`** | **Passthrough** *(default)* | **No GPU shader pass** | Best for most games & monitors whose DV Dark engine already rolls off cleanly (e.g. AW3225QF DM v4 up to ~1000–1200 nits) or games calibrated to your panel peak. GPU shader is completely skipped once the 3s toast fades (only minimal CPU work in `Present`). |
 | **`1`** | **Static Meta (BT.2390)** | ~0.12 ms | Uses the game's real intercepted `MaxCLL` / `MaxMasteringLuminance` to roll highlights smoothly into your display peak. |
-| **`2`** | **Dynamic L1 (Xbox-style)** | ~0.15 ms | Per-frame GPU Compute Shader measures live scene peak (L1) with temporal smoothing and applies hue-preserving BT.2390 into your display peak. Useful for games that blast 2000–4000 nit unmapped highlights. |
+| **`2`** | **Dynamic L1 (Xbox-style)** | ~0.15 ms | Per-frame GPU Compute Shader estimates live scene peak (L1) using an approximate `160×90` grid sample with temporal smoothing and applies hue-preserving BT.2390 into your display peak. Useful for games that blast 2000–4000 nit unmapped highlights. |
 
 ### Configuration (`dv_hook.ini`)
 
@@ -103,7 +108,29 @@ hotkey_reload_ini = Ctrl+Alt+\
 3. **Interception without breaking VRR:** `dv_hook.dll` saves the game's real metadata for the optional BT.2390 tone-mapper, forwards the captured DV desktop template to DXGI/NVAPI, and runs any optional tone-mapping + Micro-OSD directly inside the game's existing DX12/DX11 swapchain presentation pass — keeping `Hardware: Independent Flip` and hardware G-Sync intact.
 4. **HDR10+ Gaming unlock:** Hooks `NvAPI_Disp_GetHdrCapabilities`, `NvAPI_Disp_GetOutputMode`, `NvAPI_Disp_SetOutputMode`, `NvAPI_Disp_GetSourceColorSpace`, `NvAPI_Disp_SetSourceColorSpace`, and `NvAPI_Disp_SetSourceHdrMetadata`. Passing the CTA-861 HDR10+ Gaming VSVDB capability byte `0x59` at `NV_HDR_CAPABILITIES_V3+0x3C` satisfies Cyberpunk 2077's internal HDR10+ Gaming path while keeping the physical output locked to `DV Dark`.
 
-> **Note on NVIDIA driver updates:** Core DXGI hooks (`SetHDRMetaData`, `SetColorSpace1`, `Present`, `ExecuteCommandLists`) are driver-version independent. The NVAPI inline hooks verify exact function prologues before patching, so if a future NVIDIA driver changes a prologue, the hook safely skips patching that NVAPI function without crashing the game (logged in `%TEMP%\dv_hook_<pid>.log`).
+> **Note on NVIDIA driver updates:** Core DXGI hooks (`SetHDRMetaData`, `SetColorSpace1`, `Present`, `ExecuteCommandLists`) are driver-version independent. The NVAPI inline hooks suspend sibling threads and verify exact function prologues before patching; if a future NVIDIA driver changes a function's prologue, that specific NVAPI hook is safely skipped (logged in `%TEMP%\dv_hook_<pid>.log`), meaning NVAPI-specific features like `HDR10+ Gaming` spoof may stop working while the core DXGI path stays safe.
+
+---
+
+## Verified Compatibility
+
+| GPU | Monitor | OS / Driver | Title / App | API / Format | VRR / G-Sync | Notes |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| RTX 5090 | Alienware AW3225QF (4K 240 Hz, 12-bit RGB HDMI 2.1) | Windows 11 24H2 (26100) / NVIDIA `621.47` | *The Witcher 3* | DX12 / PQ10 | Confirmed | DV Dark locked, no launch/Alt+Tab flicker |
+| RTX 5090 | Alienware AW3225QF | Windows 11 24H2 (26100) / NVIDIA `621.47` | *Cyberpunk 2077* | DX12 / PQ10 + DLSS FG | Confirmed | DV Dark locked + native `HDR10+ Gaming` ON on unmodified EDID |
+| RTX 5090 | Alienware AW3225QF | Windows 11 24H2 (26100) / NVIDIA `621.47` | `dx12_dv_test` | DX12 / PQ10 & scRGB | Confirmed | 70–170 FPS sweep, hardware Hz counter tracks dynamically |
+
+*Tested on the setup above; community reports on other NVIDIA GPUs, 10-bit DisplayPort monitors, and games are welcome via Issues!*
+
+---
+
+## Known Limitations
+
+- **Primary display assumption:** Automatic DV template and peak-brightness capture queries `NvAPI_DISP_GetGDIPrimaryDisplayId`. In multi-monitor setups, make your Dolby Vision display the Windows Primary monitor (or set `target_peak_nits` manually in `dv_hook.ini`).
+- **One active game at a time:** Shared memory (`Local\DVFull_SharedState_v2`) holds a single active game telemetry/command slot. Running two hooked games simultaneously will share that slot.
+- **Late injection (`Auto-Detect`):** If `dv_hook.dll` attaches after a game has already finished its initial `SetColorSpace1` / `SetHDRMetaData` calls, the initial HDR state may not be detected until the game recreates or updates its swapchain. Use Whitelist mode or `dv_run.exe` for guaranteed early capture.
+- **Dynamic L1 peak estimation:** Mode `2` samples a `160×90` grid (1 sample per cell) for ~0.15 ms GPU cost — very small specular highlights can fall between sample points.
+- **`dvfull.exe` is a diagnostic CLI:** Subcommands such as `set-dv`, `set-hdr10`, `set-off`, and `watch --enforce` directly modify the display's NVAPI HDR state and are intended for troubleshooting only, not regular gaming use.
 
 ---
 
@@ -111,11 +138,11 @@ hotkey_reload_ini = Ctrl+Alt+\
 
 | Binary | Source | Purpose |
 | :--- | :--- | :--- |
-| **`dv_tray.exe`** | `dv_tray.cpp` | System tray daemon, whitelist watcher, color-coded icon, Live Status Window, desktop DV template capturer |
+| **`dv_tray.exe`** | `dv_tray.cpp` | System tray daemon, whitelist watcher, color-coded icon, Live Status & Hotkey Settings windows, desktop DV template capturer |
 | **`dv_hook.dll`** | `dv_hook.cpp` | In-process DX11/DX12/NVAPI hook, GPU BT.2390/L1 tone-mapper, in-shader 5×7 Micro-OSD |
-| **`dv_run.exe`** | `dv_run.cpp` | CLI launcher/injector for testing (`dv_run.exe <game.exe> [args]`, `--pid`, `--attach`, `--watch`) |
-| **`dvfull.exe`** | `main.cpp` | Standalone NVAPI HDR/Dolby Vision diagnostic CLI (`dvfull.exe status`, `watch`, `set-dv`, `set-hdr10`) |
-| **`dx12_dv_test.exe`** | `dx12_dv_test.cpp` | Minimal DX12 Independent Flip + G-Sync FPS-sweep test app (`scRGB` and `--pq --with-metadata`) |
+| **`dv_run.exe`** | `dv_run.cpp` | Early-injection CLI launcher & watcher (`dv_run.exe <game.exe> [args]`, `--pid`, `--attach`, `--watch`) |
+| **`dvfull.exe`** | `main.cpp` | Standalone NVAPI HDR/Dolby Vision **diagnostic** CLI (`status`, `watch`, `set-dv`, `set-hdr10`, `set-off`) |
+| **`dx12_dv_test.exe`** | `dx12_dv_test.cpp` | Minimal DX12 Independent Flip + G-Sync test app *(source-only utility; not bundled in release ZIP)* |
 
 ---
 

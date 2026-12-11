@@ -748,46 +748,59 @@ static bool injectIntoPid(DWORD pid) {
         return false;
     }
 
-    if (findRemoteModuleBase(pid, L"dv_hook.dll") != nullptr) {
-        CloseHandle(hProc);
-        return true;
-    }
-
-    const size_t bytes = (g_dllPath.size() + 1) * sizeof(wchar_t);
-    void* remoteMem = VirtualAllocEx(hProc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!remoteMem) {
-        CloseHandle(hProc);
-        return false;
-    }
-    if (!WriteProcessMemory(hProc, remoteMem, g_dllPath.c_str(), bytes, nullptr)) {
-        VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
-        CloseHandle(hProc);
-        return false;
-    }
-
-    HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
-    auto pLoadLib = reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(hK32, "LoadLibraryW"));
-    HANDLE hLoad = CreateRemoteThread(hProc, nullptr, 0, pLoadLib, remoteMem, 0, nullptr);
-    if (!hLoad) {
-        VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
-        CloseHandle(hProc);
-        return false;
-    }
-    WaitForSingleObject(hLoad, 10000);
-    CloseHandle(hLoad);
-    VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
-
     HMODULE remoteBase = findRemoteModuleBase(pid, L"dv_hook.dll");
-    bool ok = false;
-    if (remoteBase) {
-        auto remoteInit = reinterpret_cast<LPTHREAD_START_ROUTINE>(
-            reinterpret_cast<uintptr_t>(remoteBase) + initRva);
-        HANDLE hInit = CreateRemoteThread(hProc, nullptr, 0, remoteInit, nullptr, 0, nullptr);
-        if (hInit) {
-            WaitForSingleObject(hInit, 10000);
-            CloseHandle(hInit);
-            ok = true;
+    if (!remoteBase) {
+        const size_t bytes = (g_dllPath.size() + 1) * sizeof(wchar_t);
+        void* remoteMem = VirtualAllocEx(hProc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!remoteMem) {
+            CloseHandle(hProc);
+            return false;
         }
+        if (!WriteProcessMemory(hProc, remoteMem, g_dllPath.c_str(), bytes, nullptr)) {
+            VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
+            CloseHandle(hProc);
+            return false;
+        }
+
+        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+        auto pLoadLib = reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(hK32, "LoadLibraryW"));
+        if (!pLoadLib) {
+            VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
+            CloseHandle(hProc);
+            return false;
+        }
+        HANDLE hLoad = CreateRemoteThread(hProc, nullptr, 0, pLoadLib, remoteMem, 0, nullptr);
+        if (!hLoad) {
+            VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
+            CloseHandle(hProc);
+            return false;
+        }
+        DWORD loadWait = WaitForSingleObject(hLoad, 15000);
+        CloseHandle(hLoad);
+        if (loadWait != WAIT_OBJECT_0) {
+            // Do NOT free remoteMem while remote LoadLibraryW may still be reading the path string.
+            CloseHandle(hProc);
+            return false;
+        }
+        VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
+
+        remoteBase = findRemoteModuleBase(pid, L"dv_hook.dll");
+        if (!remoteBase) {
+            CloseHandle(hProc);
+            return false;
+        }
+    }
+
+    bool ok = false;
+    auto remoteInit = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+        reinterpret_cast<uintptr_t>(remoteBase) + initRva);
+    HANDLE hInit = CreateRemoteThread(hProc, nullptr, 0, remoteInit, nullptr, 0, nullptr);
+    if (hInit) {
+        DWORD initWait = WaitForSingleObject(hInit, 15000);
+        DWORD initExit = 1;
+        BOOL gotExit = (initWait == WAIT_OBJECT_0) ? GetExitCodeThread(hInit, &initExit) : FALSE;
+        CloseHandle(hInit);
+        ok = (initWait == WAIT_OBJECT_0 && gotExit && initExit == 0);
     }
     CloseHandle(hProc);
     return ok;

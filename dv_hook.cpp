@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <tlhelp32.h>
 #include <d3d11.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -106,6 +107,7 @@ static HookConfig g_cfg{};
 
 static std::atomic<uint64_t> g_osdUntilMs{0};
 static std::atomic<bool> g_osdPersistent{false};
+static std::atomic<bool> g_processExiting{false};
 static std::atomic<uint32_t> g_spoofedOutputMode{1};       // 1=HDR10, 2=HDR10+ Gaming
 static std::atomic<uint32_t> g_spoofedSourceCs{0xFFFFFFFFu}; // 0xFFFFFFFF = unset, 0/1/12 = spoofed NV_COLORSPACE_TYPE
 
@@ -1050,37 +1052,84 @@ struct Dx12ToneMapper {
     bool l1InUavState = true;
 
     ~Dx12ToneMapper() {
-        waitIdle();
-        if (cbUpload && cbMapped) {
-            cbUpload->Unmap(0, nullptr);
+        const bool exiting = g_processExiting.load(std::memory_order_acquire);
+        const bool idle = exiting ? false : waitIdle();
+        if (idle) {
+            if (cbUpload && cbMapped) {
+                cbUpload->Unmap(0, nullptr);
+                cbMapped = nullptr;
+            }
+            if (fenceEvent) {
+                CloseHandle(fenceEvent);
+                fenceEvent = nullptr;
+            }
+        } else {
+            // Either the process is terminating (DLL_PROCESS_DETACH under loader lock, where calling
+            // D3D12/COM Release on a torn-down device is unsafe) or the GPU fence timed out:
+            // detach GPU-owned COM references safely instead of risking a use-after-free or loader-lock deadlock.
+            if (!exiting) {
+                logMsg("WARN: Dx12ToneMapper teardown skipped resource release after fence timeout");
+            }
             cbMapped = nullptr;
-        }
-        if (fenceEvent) {
-            CloseHandle(fenceEvent);
+            cmdList.Detach();
+            for (uint32_t i = 0; i < kRingSize; ++i) allocs[i].Detach();
+            cbUpload.Detach();
+            copyTex.Detach();
+            l1Buf.Detach();
+            psoPS.Detach();
+            psoCSAnalyze.Detach();
+            psoCSSmooth.Detach();
+            rootSig.Detach();
+            srvUavHeap.Detach();
+            rtvHeap.Detach();
+            fence.Detach();
             fenceEvent = nullptr;
         }
     }
 
-    void waitIdle() {
-        if (!queue || !fence || !fenceEvent) return;
-        const uint64_t target = nextFence++;
-        if (SUCCEEDED(queue->Signal(fence.Get(), target))) {
-            if (fence->GetCompletedValue() < target) {
-                if (SUCCEEDED(fence->SetEventOnCompletion(target, fenceEvent))) {
-                    WaitForSingleObject(fenceEvent, 2000);
-                }
-            }
-        }
+    bool waitForFenceValue(uint64_t targetVal, DWORD timeoutMs) {
+        if (targetVal == 0) return true;
+        if (!fence || !fenceEvent) return false;
+        uint64_t completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return false;
+        if (completed >= targetVal) return true;
+        if (FAILED(fence->SetEventOnCompletion(targetVal, fenceEvent))) return false;
+        DWORD wr = WaitForSingleObject(fenceEvent, timeoutMs);
+        if (wr != WAIT_OBJECT_0) return false;
+        completed = fence->GetCompletedValue();
+        return (completed != UINT64_MAX && completed >= targetVal);
     }
 
-    void releaseSizeDependent() {
-        waitIdle();
+    bool waitIdle() {
+        if (!queue || !fence || !fenceEvent) return true;
+        if (device && device->GetDeviceRemovedReason() != S_OK) {
+            return true;
+        }
+        const uint64_t target = nextFence++;
+        HRESULT hr = queue->Signal(fence.Get(), target);
+        if (FAILED(hr)) {
+            logMsg("WARN: Dx12ToneMapper::waitIdle Signal failed (hr=0x%08X)", static_cast<unsigned>(hr));
+            return (device && device->GetDeviceRemovedReason() != S_OK);
+        }
+        if (waitForFenceValue(target, 5000)) return true;
+        if (device && device->GetDeviceRemovedReason() != S_OK) return true;
+        logMsg("WARN: Dx12ToneMapper::waitIdle timed out waiting for fence %llu (completed=%llu)",
+               static_cast<unsigned long long>(target),
+               static_cast<unsigned long long>(fence->GetCompletedValue()));
+        return false;
+    }
+
+    bool releaseSizeDependent() {
+        if (!waitIdle()) {
+            return false;
+        }
         copyTex.Reset();
         copyTexInSrvState = false;
         psoPS.Reset();
         width = 0;
         height = 0;
         format = DXGI_FORMAT_UNKNOWN;
+        return true;
     }
 
     bool initCore(ID3D12Device* dev, ID3D12CommandQueue* q) {
@@ -1164,6 +1213,10 @@ struct Dx12ToneMapper {
             return false;
         }
         fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!fenceEvent) {
+            failed = true;
+            return false;
+        }
 
         D3D12_DESCRIPTOR_HEAP_DESC shd{};
         shd.NumDescriptors = 3;
@@ -1252,7 +1305,7 @@ struct Dx12ToneMapper {
 
     bool ensureSizeAndFormat(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
         if (copyTex && psoPS && width == w && height == h && format == fmt) return true;
-        releaseSizeDependent();
+        if (!releaseSizeDependent()) return false;
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC gdesc{};
         gdesc.pRootSignature = rootSig.Get();
@@ -1312,9 +1365,15 @@ struct Dx12ToneMapper {
         if (bbd.SampleDesc.Count > 1) return;
         if (!ensureSizeAndFormat(static_cast<uint32_t>(bbd.Width), bbd.Height, bbd.Format)) return;
 
-        if (fence->GetCompletedValue() < fenceVals[ringIdx]) {
-            fence->SetEventOnCompletion(fenceVals[ringIdx], fenceEvent);
-            WaitForSingleObject(fenceEvent, 2000);
+        if (!waitForFenceValue(fenceVals[ringIdx], 2000)) {
+            static std::atomic<uint32_t> s_waitWarn{0};
+            if (s_waitWarn.fetch_add(1, std::memory_order_relaxed) < 8) {
+                logMsg("WARN: Dx12ToneMapper skipping frame (slot %u fence %llu incomplete, completed=%llu)",
+                       ringIdx,
+                       static_cast<unsigned long long>(fenceVals[ringIdx]),
+                       fence ? static_cast<unsigned long long>(fence->GetCompletedValue()) : 0ull);
+            }
+            return;
         }
 
         // Write CB for this ring slot
@@ -1432,10 +1491,18 @@ struct Dx12ToneMapper {
         ID3D12CommandList* lists[] = {cmdList.Get()};
         queue->ExecuteCommandLists(1, lists);
 
-        fenceVals[ringIdx] = nextFence;
-        queue->Signal(fence.Get(), nextFence);
-        ++nextFence;
-        ringIdx = (ringIdx + 1u) % kRingSize;
+        const uint64_t sigVal = nextFence;
+        HRESULT sigHr = queue->Signal(fence.Get(), sigVal);
+        if (SUCCEEDED(sigHr)) {
+            fenceVals[ringIdx] = sigVal;
+            ++nextFence;
+            ringIdx = (ringIdx + 1u) % kRingSize;
+        } else {
+            logMsg("WARN: Dx12ToneMapper queue->Signal failed (hr=0x%08X); disabling DX12 pass",
+                   static_cast<unsigned>(sigHr));
+            failed = true;
+            initialized = false;
+        }
     }
 };
 
@@ -1468,12 +1535,13 @@ struct Dx11ToneMapper {
     ComPtr<ID3D11Texture2D> copyTex;
     ComPtr<ID3D11ShaderResourceView> copySrv;
 
-    void releaseSizeDependent() {
+    bool releaseSizeDependent() {
         copySrv.Reset();
         copyTex.Reset();
         width = 0;
         height = 0;
         format = DXGI_FORMAT_UNKNOWN;
+        return true;
     }
 
     bool initCore(ID3D11Device* dev) {
@@ -1543,7 +1611,7 @@ struct Dx11ToneMapper {
 
     bool ensureSizeAndFormat(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
         if (copyTex && copySrv && width == w && height == h && format == fmt) return true;
-        releaseSizeDependent();
+        if (!releaseSizeDependent()) return false;
 
         D3D11_TEXTURE2D_DESC td{};
         td.Width = w;
@@ -2680,22 +2748,100 @@ static bool installInlineHook14(void* target, const uint8_t expected[14], void* 
     tramp[15] = 0x25;
     *reinterpret_cast<uint32_t*>(tramp + 16) = 0;
     *reinterpret_cast<uint64_t*>(tramp + 20) = reinterpret_cast<uint64_t>(target) + 14;
-    *outOrig = tramp;
+    FlushInstructionCache(GetCurrentProcess(), tramp, 32);
 
-    DWORD oldProt = 0;
-    if (!VirtualProtect(target, 14, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        return false;
-    }
     uint8_t patch[14];
     patch[0] = 0xFF;
     patch[1] = 0x25;
     *reinterpret_cast<uint32_t*>(patch + 2) = 0;
     *reinterpret_cast<uint64_t*>(patch + 6) = reinterpret_cast<uint64_t>(hookFn);
-    std::memcpy(target, patch, 14);
-    DWORD dummy = 0;
-    VirtualProtect(target, 14, oldProt, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), target, 14);
-    FlushInstructionCache(GetCurrentProcess(), tramp, 32);
+
+    const DWORD curPid = GetCurrentProcessId();
+    const DWORD curTid = GetCurrentThreadId();
+    const uintptr_t targetStart = reinterpret_cast<uintptr_t>(target);
+    const uintptr_t targetEnd = targetStart + 14;
+
+    bool patched = false;
+    bool busyCollision = false;
+    bool mismatchDuringPatch = false;
+
+    // Suspend sibling threads (allocating handles BEFORE freezing anything to avoid heap-lock deadlocks)
+    // and verify no thread RIP is inside [target, target+14) before writing the 14-byte jump.
+    for (int attempt = 0; attempt < 5 && !patched; ++attempt) {
+        std::vector<HANDLE> threadHandles;
+        std::vector<bool> wasSuspended;
+
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (Thread32First(snap, &te)) {
+                do {
+                    if (te.th32OwnerProcessID == curPid && te.th32ThreadID != curTid) {
+                        HANDLE hTh = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+                        if (hTh) {
+                            threadHandles.push_back(hTh);
+                        }
+                    }
+                } while (Thread32Next(snap, &te));
+            }
+            CloseHandle(snap);
+        }
+        wasSuspended.assign(threadHandles.size(), false);
+
+        // No heap allocations or logging while sibling threads are suspended!
+        bool ripInsidePatch = false;
+        for (size_t i = 0; i < threadHandles.size(); ++i) {
+            if (SuspendThread(threadHandles[i]) != static_cast<DWORD>(-1)) {
+                wasSuspended[i] = true;
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(threadHandles[i], &ctx)) {
+                    uintptr_t rip = static_cast<uintptr_t>(ctx.Rip);
+                    if (rip >= targetStart && rip < targetEnd) {
+                        ripInsidePatch = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!ripInsidePatch) {
+            if (std::memcmp(target, expected, 14) == 0) {
+                DWORD oldProt = 0;
+                if (VirtualProtect(target, 14, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                    *outOrig = tramp;
+                    std::memcpy(target, patch, 14);
+                    DWORD dummy = 0;
+                    VirtualProtect(target, 14, oldProt, &dummy);
+                    FlushInstructionCache(GetCurrentProcess(), target, 14);
+                    patched = true;
+                }
+            } else {
+                mismatchDuringPatch = true;
+            }
+        } else {
+            busyCollision = true;
+        }
+
+        for (size_t i = 0; i < threadHandles.size(); ++i) {
+            if (wasSuspended[i]) ResumeThread(threadHandles[i]);
+            CloseHandle(threadHandles[i]);
+        }
+
+        if (mismatchDuringPatch) break;
+        if (!patched && ripInsidePatch) {
+            Sleep(1);
+        }
+    }
+
+    if (!patched) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        logMsg("Skipped inline hook for %s at %p (%s)", name, target,
+               mismatchDuringPatch ? "prologue changed" : (busyCollision ? "thread RIP in prologue" : "VirtualProtect failed"));
+        return false;
+    }
+
     logMsg("Hooked %s at %p", name, target);
     return true;
 }
@@ -2942,11 +3088,14 @@ extern "C" __declspec(dllexport) DWORD WINAPI DvHookInit(LPVOID) {
     return 0;
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_selfModule = hModule;
         DisableThreadLibraryCalls(hModule);
     } else if (reason == DLL_PROCESS_DETACH) {
+        if (lpReserved != nullptr) {
+            g_processExiting.store(true, std::memory_order_release);
+        }
         if (DvSharedState* s = g_shm.ptr()) {
             if (s->activePid == GetCurrentProcessId()) {
                 s->activePid = 0;

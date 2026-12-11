@@ -79,6 +79,11 @@ static bool injectAndInit(HANDLE hProc, DWORD pid, const std::wstring& dllPath) 
 
     HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
     auto pLoadLibraryW = reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(hKernel32, "LoadLibraryW"));
+    if (!pLoadLibraryW) {
+        std::cerr << "[ERROR] Failed to resolve LoadLibraryW.\n";
+        VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
+        return false;
+    }
 
     HANDLE hLoadThread = CreateRemoteThread(hProc, nullptr, 0, pLoadLibraryW, remoteMem, 0, nullptr);
     if (!hLoadThread) {
@@ -86,14 +91,25 @@ static bool injectAndInit(HANDLE hProc, DWORD pid, const std::wstring& dllPath) 
         VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
         return false;
     }
-    WaitForSingleObject(hLoadThread, 15000);
+
+    DWORD loadWait = WaitForSingleObject(hLoadThread, 15000);
+    DWORD loadExit = 0;
+    BOOL gotLoadExit = (loadWait == WAIT_OBJECT_0) ? GetExitCodeThread(hLoadThread, &loadExit) : FALSE;
     CloseHandle(hLoadThread);
+
+    if (loadWait != WAIT_OBJECT_0) {
+        // Intentionally do NOT free remoteMem while remote LoadLibraryW may still read the path string.
+        std::cerr << "[ERROR] LoadLibraryW remote thread did not finish in time (wait=" << loadWait
+                  << ", err=" << GetLastError() << ").\n";
+        return false;
+    }
     VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
 
-    // Find remote base of dv_hook.dll and invoke DvHookInit synchronously
+    // Find remote base of dv_hook.dll (64-bit safe verification) and invoke DvHookInit synchronously
     HMODULE remoteBase = findRemoteModuleBase(pid, L"dv_hook.dll");
     if (!remoteBase) {
-        std::cerr << "[ERROR] dv_hook.dll did not appear in target process (pid=" << pid << ").\n";
+        std::cerr << "[ERROR] dv_hook.dll failed to load in target process (pid=" << pid
+                  << ", gotExit=" << (gotLoadExit ? 1 : 0) << ", exitCode=0x" << std::hex << loadExit << std::dec << ").\n";
         return false;
     }
 
@@ -104,8 +120,17 @@ static bool injectAndInit(HANDLE hProc, DWORD pid, const std::wstring& dllPath) 
         std::cerr << "[ERROR] CreateRemoteThread(DvHookInit) failed: " << GetLastError() << "\n";
         return false;
     }
-    WaitForSingleObject(hInitThread, 15000);
+
+    DWORD initWait = WaitForSingleObject(hInitThread, 15000);
+    DWORD initExit = 1;
+    BOOL gotInitExit = (initWait == WAIT_OBJECT_0) ? GetExitCodeThread(hInitThread, &initExit) : FALSE;
     CloseHandle(hInitThread);
+
+    if (initWait != WAIT_OBJECT_0 || !gotInitExit || initExit != 0) {
+        std::cerr << "[ERROR] DvHookInit did not complete cleanly (wait=" << initWait
+                  << ", gotExit=" << (gotInitExit ? 1 : 0) << ", exitCode=" << initExit << ").\n";
+        return false;
+    }
 
     std::cout << "[OK] Injected dv_hook.dll into PID " << pid
               << " and completed DvHookInit() (log: %TEMP%\\dv_hook_" << pid << ".log)\n";
@@ -220,14 +245,39 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     // Default: launch suspended -> inject + init -> resume
+    // Properly quote Windows CommandLineToArgvW arguments (handles spaces, tabs, quotes, trailing backslashes)
+    auto quoteWindowsArg = [](const std::wstring& arg) -> std::wstring {
+        if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+            return arg;
+        }
+        std::wstring out = L"\"";
+        size_t backslashes = 0;
+        for (wchar_t c : arg) {
+            if (c == L'\\') {
+                ++backslashes;
+            } else if (c == L'"') {
+                out.append(backslashes * 2 + 1, L'\\');
+                out.push_back(L'"');
+                backslashes = 0;
+            } else {
+                if (backslashes > 0) {
+                    out.append(backslashes, L'\\');
+                    backslashes = 0;
+                }
+                out.push_back(c);
+            }
+        }
+        if (backslashes > 0) {
+            out.append(backslashes * 2, L'\\');
+        }
+        out.push_back(L'"');
+        return out;
+    };
+
     std::wstring cmdLine;
     for (int i = 1; i < argc; ++i) {
         if (i > 1) cmdLine += L" ";
-        std::wstring a = argv[i];
-        bool needsQuote = (a.find(L' ') != std::wstring::npos);
-        if (needsQuote) cmdLine += L"\"";
-        cmdLine += a;
-        if (needsQuote) cmdLine += L"\"";
+        cmdLine += quoteWindowsArg(argv[i]);
     }
 
     // Set working directory to target exe directory if it contains a path
