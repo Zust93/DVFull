@@ -30,6 +30,7 @@ constexpr UINT ID_TRAY_MODE_0 = 1010;
 constexpr UINT ID_TRAY_MODE_1 = 1011;
 constexpr UINT ID_TRAY_MODE_2 = 1012;
 constexpr UINT ID_TRAY_TOGGLE_HUD = 1013;
+constexpr UINT ID_TRAY_HOTKEYS = 1014;
 
 constexpr UINT ID_TRAY_ENABLED = 1001;
 constexpr UINT ID_TRAY_AUTODETECT = 1002;
@@ -60,6 +61,7 @@ static DvSharedMemory g_shm;
 static HINSTANCE g_hInst = nullptr;
 static HWND g_hwnd = nullptr;
 static HWND g_statusHwnd = nullptr;
+static HWND g_hotkeysHwnd = nullptr;
 static NOTIFYICONDATAW g_nid{};
 
 static HICON g_iconIdle = nullptr;
@@ -90,7 +92,14 @@ struct LiveTelemetry {
 
 static LiveTelemetry g_live;
 static RECT g_btnRects[4]{};
+static RECT g_statusFootRect{};
 static int g_hoverBtn = -1;
+
+// Hotkey Settings Window state
+static std::wstring g_hkDraft[3];
+static int g_hkCaptureIdx = -1;
+static int g_hkHoverId = -1;     // 0..2=bind btn, 3..5=clear btn, 6=reset, 7=cancel, 8=save
+static RECT g_hkCtrlRects[9]{};
 
 // ============================================================================
 // Helpers
@@ -254,10 +263,8 @@ static void ensureDefaultFiles() {
         std::ofstream out(iniPath, std::ios::out | std::ios::trunc);
         if (out) {
             out << "; DVFull - Windows 11 Dolby Vision (LLDV) Lock & GPU Tone-Mapper Config\n"
-                << "; Hotkeys in-game:\n"
-                << ";   Ctrl+Alt+F9  = Cycle mode (0=Passthrough -> 1=StaticMeta -> 2=DynamicL1)\n"
-                << ";   Ctrl+Alt+F8  = Reload dv_hook.ini on the fly\n"
-                << ";   Ctrl+Alt+F10 = Toggle persistent in-game Micro-HUD\n\n"
+                << "; Configurable hotkeys syntax: [Ctrl+][Alt+][Shift+][Win+]<Key> or None to disable.\n"
+                << "; Examples: Ctrl+Alt+[, Ctrl+Alt+Insert, Ctrl+Shift+M, Alt+Home, Num1, 0x78, None\n\n"
                 << "[General]\n"
                 << "; 0 = Passthrough (0.00ms, DV Dark lock only), 1 = StaticMeta BT.2390, 2 = DynamicL1\n"
                 << "mode = 0\n"
@@ -272,7 +279,11 @@ static void ensureDefaultFiles() {
                 << "osd_toast_sec = 3.0\n"
                 << "osd_startup_toast = 1\n"
                 << "spoof_hdr10plus_gaming = 1\n"
-                << "spoof_hdr10plus_ext = 0x59\n";
+                << "spoof_hdr10plus_ext = 0x59\n\n"
+                << "; In-game hotkeys (defaults work on 60%/65%/75%/TKL/full keyboards)\n"
+                << "hotkey_cycle_mode = Ctrl+Alt+[\n"
+                << "hotkey_toggle_hud = Ctrl+Alt+]\n"
+                << "hotkey_reload_ini = Ctrl+Alt+\\\n";
         }
     }
 }
@@ -365,10 +376,67 @@ static void captureDesktopDvTemplate() {
     FreeLibrary(nv);
 }
 
+static constexpr wchar_t kDefaultHkCycle[]  = L"Ctrl+Alt+[";
+static constexpr wchar_t kDefaultHkHud[]    = L"Ctrl+Alt+]";
+static constexpr wchar_t kDefaultHkReload[] = L"Ctrl+Alt+\\";
+
+static std::wstring g_hkCycleMode = kDefaultHkCycle;
+static std::wstring g_hkToggleHud = kDefaultHkHud;
+static std::wstring g_hkReloadIni = kDefaultHkReload;
+
+static void loadIniHotkeys() {
+    std::wstring cycle  = kDefaultHkCycle;
+    std::wstring hud    = kDefaultHkHud;
+    std::wstring reload = kDefaultHkReload;
+
+    auto normalizeDisplay = [](const std::wstring& val) -> std::wstring {
+        std::wstring low = toLowerW(val);
+        if (low.empty() || low == L"none" || low == L"off" || low == L"disabled" || low == L"0") {
+            return L"None";
+        }
+        return val;
+    };
+
+    std::wifstream in(g_selfDir + L"\\dv_hook.ini");
+    if (in) {
+        std::wstring line;
+        while (std::getline(in, line)) {
+            std::wstring t = trimW(line);
+            if (t.empty() || t[0] == L';' || t[0] == L'#' || t[0] == L'[') continue;
+            for (size_t i = 1; i < t.size(); ++i) {
+                if ((t[i] == L';' || t[i] == L'#') && (t[i - 1] == L' ' || t[i - 1] == L'\t')) {
+                    t = trimW(t.substr(0, i));
+                    break;
+                }
+            }
+            size_t eq = t.find(L'=');
+            if (eq == std::wstring::npos) continue;
+            std::wstring k = toLowerW(trimW(t.substr(0, eq)));
+            std::wstring v = trimW(t.substr(eq + 1));
+            if (k == L"hotkey_cycle_mode") cycle = normalizeDisplay(v);
+            else if (k == L"hotkey_toggle_hud") hud = normalizeDisplay(v);
+            else if (k == L"hotkey_reload_ini") reload = normalizeDisplay(v);
+        }
+    }
+    g_hkCycleMode = std::move(cycle);
+    g_hkToggleHud = std::move(hud);
+    g_hkReloadIni = std::move(reload);
+}
+
+static void saveIniHotkeys(const std::wstring& cycle, const std::wstring& hud, const std::wstring& reload) {
+    std::wstring iniPath = g_selfDir + L"\\dv_hook.ini";
+    WritePrivateProfileStringW(L"General", L"hotkey_cycle_mode", cycle.c_str(), iniPath.c_str());
+    WritePrivateProfileStringW(L"General", L"hotkey_toggle_hud", hud.c_str(), iniPath.c_str());
+    WritePrivateProfileStringW(L"General", L"hotkey_reload_ini", reload.c_str(), iniPath.c_str());
+    g_hkCycleMode = cycle;
+    g_hkToggleHud = hud;
+    g_hkReloadIni = reload;
+}
+
 static int readIniMode() {
     std::wstring iniPath = g_selfDir + L"\\dv_hook.ini";
-    UINT val = GetPrivateProfileIntW(L"General", L"mode", 2, iniPath.c_str());
-    return (val <= 2) ? static_cast<int>(val) : 2;
+    UINT val = GetPrivateProfileIntW(L"General", L"mode", 0, iniPath.c_str());
+    return (val <= 2) ? static_cast<int>(val) : 0;
 }
 
 static void writeIniMode(int mode) {
@@ -453,6 +521,12 @@ static void sendToggleHudToActiveGame() {
     }
 }
 
+static void sendReloadConfigToActiveGame() {
+    if (DvSharedState* s = g_shm.ptr()) {
+        InterlockedIncrement(&s->reloadConfigSeq);
+    }
+}
+
 static void pollSharedTelemetry() {
     LiveTelemetry next{};
     next.mode = g_selectedMode.load();
@@ -481,7 +555,7 @@ static void pollSharedTelemetry() {
             std::memcpy(exeBuf, s->exeName, sizeof(exeBuf) - 1);
             next.exeName = widenAscii(exeBuf);
 
-            // Sync mode if user cycled via Ctrl+Alt+F9 in-game
+            // Sync mode if user cycled via in-game hotkey
             if (g_selectedMode.load() != next.mode) {
                 g_selectedMode.store(next.mode);
             }
@@ -1013,12 +1087,14 @@ static void paintStatusWindow(HWND hwnd) {
         DrawTextW(memDc, btnLabels[i], -1, &g_btnRects[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Footer hotkeys hint
+    // Footer hotkeys hint (dynamically read from dv_hook.ini; clickable to open Hotkey Settings)
     SelectObject(memDc, fSmall);
     SetTextColor(memDc, colMuted);
-    RECT rFoot{16, 244, W - 16, H - 6};
-    DrawTextW(memDc, L"Hotkeys: Ctrl+Alt+F9 Mode  |  Ctrl+Alt+F10 Pin HUD  |  Ctrl+Alt+F8 Reload INI",
-              -1, &rFoot, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    g_statusFootRect = RECT{12, 244, W - 12, H - 6};
+    wchar_t footBuf[192]{};
+    std::swprintf(footBuf, 192, L"Hotkeys (click to edit): %s Mode  |  %s HUD  |  %s Reload",
+                  g_hkCycleMode.c_str(), g_hkToggleHud.c_str(), g_hkReloadIni.c_str());
+    DrawTextW(memDc, footBuf, -1, &g_statusFootRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     BitBlt(hdc, 0, 0, W, H, memDc, 0, 0, SRCCOPY);
 
@@ -1031,6 +1107,8 @@ static void paintStatusWindow(HWND hwnd) {
     DeleteDC(memDc);
     EndPaint(hwnd, &ps);
 }
+
+static void showHotkeysWindow();
 
 static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -1060,8 +1138,11 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (PtInRect(&g_btnRects[i], pt)) {
                     if (i < 3) sendModeToActiveGame(i);
                     else sendToggleHudToActiveGame();
-                    break;
+                    return 0;
                 }
+            }
+            if (PtInRect(&g_statusFootRect, pt)) {
+                showHotkeysWindow();
             }
             return 0;
         }
@@ -1094,6 +1175,7 @@ static void showStatusWindow() {
             nullptr, nullptr, g_hInst, nullptr);
     }
     if (g_statusHwnd) {
+        loadIniHotkeys();
         pollSharedTelemetry();
         ShowWindow(g_statusHwnd, SW_SHOWNORMAL);
         SetForegroundWindow(g_statusHwnd);
@@ -1102,10 +1184,339 @@ static void showStatusWindow() {
 }
 
 // ============================================================================
+// Hotkey Settings Window (interactive key-capture GUI from tray)
+// ============================================================================
+
+static bool isModifierVk(UINT vk) {
+    return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+           vk == VK_MENU    || vk == VK_LMENU    || vk == VK_RMENU    ||
+           vk == VK_SHIFT   || vk == VK_LSHIFT   || vk == VK_RSHIFT   ||
+           vk == VK_LWIN    || vk == VK_RWIN;
+}
+
+static std::wstring vkToKeyNameW(UINT vk) {
+    if (vk >= 'A' && vk <= 'Z') return std::wstring(1, static_cast<wchar_t>(vk));
+    if (vk >= '0' && vk <= '9') return std::wstring(1, static_cast<wchar_t>(vk));
+    if (vk >= VK_F1 && vk <= VK_F24) return L"F" + std::to_wstring(vk - VK_F1 + 1);
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return L"Num" + std::to_wstring(vk - VK_NUMPAD0);
+    switch (vk) {
+        case VK_PRIOR:      return L"PageUp";
+        case VK_NEXT:       return L"PageDown";
+        case VK_HOME:       return L"Home";
+        case VK_END:        return L"End";
+        case VK_INSERT:     return L"Insert";
+        case VK_DELETE:     return L"Delete";
+        case VK_PAUSE:      return L"Pause";
+        case VK_SCROLL:     return L"ScrollLock";
+        case VK_SNAPSHOT:   return L"PrintScreen";
+        case VK_SPACE:      return L"Space";
+        case VK_TAB:        return L"Tab";
+        case VK_BACK:       return L"Backspace";
+        case VK_RETURN:     return L"Enter";
+        case VK_UP:         return L"Up";
+        case VK_DOWN:       return L"Down";
+        case VK_LEFT:       return L"Left";
+        case VK_RIGHT:      return L"Right";
+        case VK_ADD:        return L"NumAdd";
+        case VK_SUBTRACT:   return L"NumSub";
+        case VK_MULTIPLY:   return L"NumMul";
+        case VK_DIVIDE:     return L"NumDiv";
+        case VK_DECIMAL:    return L"NumDec";
+        case VK_OEM_MINUS:  return L"-";
+        case VK_OEM_PLUS:   return L"=";
+        case VK_OEM_4:      return L"[";
+        case VK_OEM_6:      return L"]";
+        case VK_OEM_5:      return L"\\";
+        case VK_OEM_1:      return L"Semicolon";
+        case VK_OEM_7:      return L"'";
+        case VK_OEM_COMMA:  return L",";
+        case VK_OEM_PERIOD: return L".";
+        case VK_OEM_2:      return L"/";
+        case VK_OEM_3:      return L"~";
+        default: {
+            wchar_t hexBuf[16]{};
+            std::swprintf(hexBuf, 16, L"0x%02X", vk);
+            return hexBuf;
+        }
+    }
+}
+
+static std::wstring formatCapturedComboW(UINT vk) {
+    std::wstring res;
+    if (GetKeyState(VK_CONTROL) & 0x8000) res += L"Ctrl+";
+    if (GetKeyState(VK_MENU)    & 0x8000) res += L"Alt+";
+    if (GetKeyState(VK_SHIFT)   & 0x8000) res += L"Shift+";
+    if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) res += L"Win+";
+    res += vkToKeyNameW(vk);
+    return res;
+}
+
+static void paintHotkeysWindow(HWND hwnd) {
+    PAINTSTRUCT ps{};
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT cr{};
+    GetClientRect(hwnd, &cr);
+    const int W = cr.right - cr.left;
+    const int H = cr.bottom - cr.top;
+    if (W <= 0 || H <= 0) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
+    HDC memDc = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, W, H);
+    HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+
+    const COLORREF colBg      = RGB(16, 17, 26);
+    const COLORREF colCard    = RGB(24, 26, 39);
+    const COLORREF colField   = RGB(18, 20, 32);
+    const COLORREF colHover   = RGB(36, 40, 60);
+    const COLORREF colBorder  = RGB(48, 54, 80);
+    const COLORREF colAccent  = RGB(0, 224, 255);
+    const COLORREF colViolet  = RGB(124, 77, 255);
+    const COLORREF colGreen   = RGB(76, 230, 140);
+    const COLORREF colText    = RGB(236, 240, 248);
+    const COLORREF colMuted   = RGB(145, 154, 178);
+
+    fillSolidRect(memDc, cr, colBg);
+    RECT topBar{0, 0, W, 4};
+    fillSolidRect(memDc, topBar, colViolet);
+
+    HFONT fTitle = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    HFONT fLabel = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    HFONT fMono  = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
+    HFONT fSmall = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+
+    SetBkMode(memDc, TRANSPARENT);
+
+    SelectObject(memDc, fTitle);
+    SetTextColor(memDc, colText);
+    RECT rTitle{16, 12, W - 16, 34};
+    DrawTextW(memDc, L"In-Game Hotkey Settings", -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(memDc, fSmall);
+    SetTextColor(memDc, colMuted);
+    RECT rSub{16, 34, W - 16, 52};
+    DrawTextW(memDc, L"Click a binding box and press any key combo (Esc cancels). Applies immediately.",
+              -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    RECT rCard{16, 58, W - 16, 200};
+    drawRoundedBox(memDc, rCard, 10, colCard, colBorder);
+
+    const wchar_t* rowNames[3] = {L"Cycle Mode", L"Toggle Micro-HUD", L"Reload Config (INI)"};
+    for (int i = 0; i < 3; ++i) {
+        int ry = 70 + i * 42;
+        RECT rLbl{rCard.left + 14, ry, rCard.left + 150, ry + 30};
+        SelectObject(memDc, fLabel);
+        SetTextColor(memDc, colText);
+        DrawTextW(memDc, rowNames[i], -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        RECT rBind{rCard.left + 154, ry, rCard.right - 74, ry + 30};
+        g_hkCtrlRects[i] = rBind;
+        bool capturing = (g_hkCaptureIdx == i);
+        bool hovBind = (g_hkHoverId == i);
+        COLORREF fCol = capturing ? RGB(14, 38, 48) : (hovBind ? colHover : colField);
+        COLORREF bCol = capturing ? colAccent : (hovBind ? colViolet : colBorder);
+        drawRoundedBox(memDc, rBind, 6, fCol, bCol);
+
+        SelectObject(memDc, capturing ? fSmall : fMono);
+        SetTextColor(memDc, capturing ? colAccent : (g_hkDraft[i] == L"None" ? colMuted : colText));
+        const wchar_t* txt = capturing ? L"Press key combo... (Esc)" : g_hkDraft[i].c_str();
+        DrawTextW(memDc, txt, -1, &rBind, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        RECT rClr{rCard.right - 66, ry, rCard.right - 12, ry + 30};
+        g_hkCtrlRects[3 + i] = rClr;
+        bool hovClr = (g_hkHoverId == 3 + i);
+        drawRoundedBox(memDc, rClr, 6, hovClr ? colHover : colField, hovClr ? colViolet : colBorder);
+        SelectObject(memDc, fSmall);
+        SetTextColor(memDc, hovClr ? colText : colMuted);
+        DrawTextW(memDc, L"Clear", -1, &rClr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // Bottom buttons: [Reset Defaults]   [Cancel] [Save & Apply]
+    g_hkCtrlRects[6] = RECT{16, 212, 138, 244};
+    g_hkCtrlRects[7] = RECT{W - 216, 212, W - 134, 244};
+    g_hkCtrlRects[8] = RECT{W - 126, 212, W - 16, 244};
+
+    const wchar_t* botTxt[3] = {L"Reset Defaults", L"Cancel", L"Save & Apply"};
+    for (int i = 0; i < 3; ++i) {
+        int id = 6 + i;
+        bool hov = (g_hkHoverId == id);
+        bool isSave = (i == 2);
+        COLORREF fCol = isSave ? (hov ? RGB(26, 62, 46) : RGB(18, 44, 34))
+                               : (hov ? colHover : colCard);
+        COLORREF bCol = isSave ? colGreen : (hov ? colViolet : colBorder);
+        COLORREF tCol = isSave ? colGreen : colText;
+        drawRoundedBox(memDc, g_hkCtrlRects[id], 6, fCol, bCol);
+        SelectObject(memDc, fLabel);
+        SetTextColor(memDc, tCol);
+        DrawTextW(memDc, botTxt[i], -1, &g_hkCtrlRects[id], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    BitBlt(hdc, 0, 0, W, H, memDc, 0, 0, SRCCOPY);
+
+    DeleteObject(fTitle);
+    DeleteObject(fLabel);
+    DeleteObject(fMono);
+    DeleteObject(fSmall);
+    SelectObject(memDc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(memDc);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK HotkeysWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            paintHotkeysWindow(hwnd);
+            return 0;
+        case WM_MOUSEMOVE: {
+            POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+            int nextHover = -1;
+            for (int i = 0; i < 9; ++i) {
+                if (PtInRect(&g_hkCtrlRects[i], pt)) {
+                    nextHover = i;
+                    break;
+                }
+            }
+            if (nextHover != g_hkHoverId) {
+                g_hkHoverId = nextHover;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+            for (int i = 0; i < 3; ++i) {
+                if (PtInRect(&g_hkCtrlRects[i], pt)) {
+                    g_hkCaptureIdx = (g_hkCaptureIdx == i) ? -1 : i;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&g_hkCtrlRects[3 + i], pt)) {
+                    g_hkCaptureIdx = -1;
+                    g_hkDraft[i] = L"None";
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            if (PtInRect(&g_hkCtrlRects[6], pt)) {
+                g_hkCaptureIdx = -1;
+                g_hkDraft[0] = kDefaultHkCycle;
+                g_hkDraft[1] = kDefaultHkHud;
+                g_hkDraft[2] = kDefaultHkReload;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (PtInRect(&g_hkCtrlRects[7], pt)) {
+                g_hkCaptureIdx = -1;
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            if (PtInRect(&g_hkCtrlRects[8], pt)) {
+                g_hkCaptureIdx = -1;
+                saveIniHotkeys(g_hkDraft[0], g_hkDraft[1], g_hkDraft[2]);
+                sendReloadConfigToActiveGame();
+                if (g_statusHwnd && IsWindowVisible(g_statusHwnd)) {
+                    InvalidateRect(g_statusHwnd, nullptr, FALSE);
+                }
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            if (g_hkCaptureIdx >= 0) {
+                g_hkCaptureIdx = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN: {
+            UINT vk = static_cast<UINT>(wp);
+            if (g_hkCaptureIdx >= 0) {
+                if (vk == VK_ESCAPE) {
+                    g_hkCaptureIdx = -1;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (isModifierVk(vk)) {
+                    return 0;
+                }
+                g_hkDraft[g_hkCaptureIdx] = formatCapturedComboW(vk);
+                g_hkCaptureIdx = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (vk == VK_ESCAPE) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            break;
+        }
+        case WM_CHAR:
+        case WM_SYSCHAR:
+            if (g_hkCaptureIdx >= 0) return 0;
+            break;
+        case WM_KILLFOCUS:
+            if (g_hkCaptureIdx >= 0) {
+                g_hkCaptureIdx = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_CLOSE:
+            g_hkCaptureIdx = -1;
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void showHotkeysWindow() {
+    loadIniHotkeys();
+    g_hkDraft[0] = g_hkCycleMode;
+    g_hkDraft[1] = g_hkToggleHud;
+    g_hkDraft[2] = g_hkReloadIni;
+    g_hkCaptureIdx = -1;
+    g_hkHoverId = -1;
+
+    if (!g_hotkeysHwnd) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = HotkeysWndProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        wc.hIcon = g_iconIdle;
+        wc.lpszClassName = L"DVFullHotkeysWnd";
+        RegisterClassExW(&wc);
+
+        DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        RECT rc{0, 0, 460, 258};
+        AdjustWindowRectEx(&rc, style, FALSE, 0);
+
+        g_hotkeysHwnd = CreateWindowExW(
+            0, wc.lpszClassName, L"DVFull — Hotkey Settings",
+            style, CW_USEDEFAULT, CW_USEDEFAULT,
+            rc.right - rc.left, rc.bottom - rc.top,
+            nullptr, nullptr, g_hInst, nullptr);
+    }
+    if (g_hotkeysHwnd) {
+        ShowWindow(g_hotkeysHwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(g_hotkeysHwnd);
+        InvalidateRect(g_hotkeysHwnd, nullptr, FALSE);
+    }
+}
+
+// ============================================================================
 // Tray Context Menu & Hidden Message Window
 // ============================================================================
 
 static void showTrayMenu(HWND hwnd) {
+    loadIniHotkeys();
     pollSharedTelemetry();
 
     HMENU menu = CreatePopupMenu();
@@ -1136,16 +1547,23 @@ static void showTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING, ID_TRAY_MODE_2, L"Mode 2: Dynamic L1 (Xbox-style)");
     CheckMenuRadioItem(menu, ID_TRAY_MODE_0, ID_TRAY_MODE_2, ID_TRAY_MODE_0 + curMode, MF_BYCOMMAND);
 
+    wchar_t hudItem[96]{};
+    if (g_hkToggleHud == L"None") {
+        std::swprintf(hudItem, 96, L"Pin In-Game HUD");
+    } else {
+        std::swprintf(hudItem, 96, L"Pin In-Game HUD (%s)", g_hkToggleHud.c_str());
+    }
     AppendMenuW(menu, MF_STRING | ((g_live.active && g_live.persistentOsd) ? MF_CHECKED : 0),
-                ID_TRAY_TOGGLE_HUD, L"Pin In-Game HUD (Ctrl+Alt+F10)");
+                ID_TRAY_TOGGLE_HUD, hudItem);
+    AppendMenuW(menu, MF_STRING, ID_TRAY_HOTKEYS, L"Configure Hotkeys...");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g_enabled.load() ? MF_CHECKED : 0), ID_TRAY_ENABLED, L"DVFull Active");
     AppendMenuW(menu, MF_STRING | (g_autoDetect.load() ? MF_CHECKED : 0), ID_TRAY_AUTODETECT, L"Auto-Detect All DX11/DX12 Games");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EDIT_GAMES, L"Edit dv_games.txt (Whitelist)");
-    AppendMenuW(menu, MF_STRING, ID_TRAY_EDIT_INI, L"Edit dv_hook.ini (Tone-Mapper)");
-    AppendMenuW(menu, MF_STRING, ID_TRAY_RELOAD, L"Reload dv_games.txt");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EDIT_INI, L"Edit dv_hook.ini (Settings & Hotkeys)");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_RELOAD, L"Reload Config & Whitelist");
     AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_LOG, L"Open Latest Hook Log");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (isAutostartEnabled() ? MF_CHECKED : 0), ID_TRAY_AUTOSTART, L"Start with Windows");
@@ -1192,6 +1610,9 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case ID_TRAY_TOGGLE_HUD:
                     sendToggleHudToActiveGame();
                     return 0;
+                case ID_TRAY_HOTKEYS:
+                    showHotkeysWindow();
+                    return 0;
                 case ID_TRAY_ENABLED:
                     g_enabled.store(!g_enabled.load());
                     updateTrayVisuals();
@@ -1218,11 +1639,13 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 case ID_TRAY_RELOAD:
                     loadWhitelist();
+                    loadIniHotkeys();
+                    sendReloadConfigToActiveGame();
                     if (!g_live.active) {
                         captureDesktopDvTemplate();
-                        if (g_statusHwnd && IsWindowVisible(g_statusHwnd)) {
-                            InvalidateRect(g_statusHwnd, nullptr, FALSE);
-                        }
+                    }
+                    if (g_statusHwnd && IsWindowVisible(g_statusHwnd)) {
+                        InvalidateRect(g_statusHwnd, nullptr, FALSE);
                     }
                     return 0;
                 case ID_TRAY_OPEN_LOG:
@@ -1233,6 +1656,10 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 case ID_TRAY_EXIT:
                     g_running.store(false);
+                    if (g_hotkeysHwnd) {
+                        DestroyWindow(g_hotkeysHwnd);
+                        g_hotkeysHwnd = nullptr;
+                    }
                     if (g_statusHwnd) {
                         DestroyWindow(g_statusHwnd);
                         g_statusHwnd = nullptr;
@@ -1275,6 +1702,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     ensureDefaultFiles();
     loadWhitelist();
+    loadIniHotkeys();
     g_selectedMode.store(readIniMode());
     g_shm.openOrCreate();
     captureDesktopDvTemplate();

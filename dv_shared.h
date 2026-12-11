@@ -38,7 +38,7 @@ struct DvSharedState {
     uint32_t gameMaxFALL;
     float    targetPeakNits;
     uint32_t persistentOsd;
-    uint32_t reserved0;
+    volatile LONG reloadConfigSeq;        // bumped when tray updates dv_hook.ini (e.g. hotkeys)
     char     exeName[64];
 
     // Live Windows 11 Dolby Vision desktop metadata template captured by dv_tray.exe

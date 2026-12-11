@@ -1,6 +1,6 @@
 # DVFull
 
-**Lock Windows 11 Dolby Vision (LLDV) in HDR10 games without breaking hardware G-Sync / VRR — works on both 10-bit (DP/HDMI) and 12-bit (HDMI) outputs, zero third-party dependencies, ~118 KB native C++.**
+**Lock Windows 11 Dolby Vision (LLDV) in HDR10 games without breaking hardware G-Sync / VRR — works on both 10-bit (DP/HDMI) and 12-bit (HDMI) outputs, zero third-party dependencies, portable native C++.**
 
 ## The Problem
 
@@ -19,13 +19,14 @@ On Windows 11 with NVIDIA GPUs and Dolby Vision OLED monitors (such as the **Ali
 
 ---
 
-## ⚠️ Anti-Cheat Warning (Read Before Use)
+## ⚠️ Anti-Cheat & Antivirus Notice (Read Before Use)
 
-`dv_hook.dll` uses DLL injection, DXGI/D3D12 vtable hooks, and NVAPI inline hooks inside the target game process.
+`dv_hook.dll` uses DLL injection (`LoadLibraryW` via `CreateRemoteThread`), DXGI/D3D12 vtable hooks, and NVAPI inline hooks inside the target game process.
 
 - **Use ONLY for single-player / offline HDR games** (e.g. *The Witcher 3*, *Cyberpunk 2077*, *Alan Wake 2*, etc.).
 - **Do NOT add anti-cheat or online multiplayer games** (VAC / CS2, EAC, BattlEye, Vanguard, Ricochet, Javelin, Path of Exile 2, etc.) to `dv_games.txt`.
 - By default, `dv_tray.exe` runs in strict **Whitelist mode** (`Auto-Detect` OFF) and never opens or touches processes not listed in `dv_games.txt`.
+- **Windows SmartScreen / Defender:** Because the release binaries are unsigned and use standard DLL injection APIs, SmartScreen or antivirus heuristics may flag them as a false positive. All official release zips are built transparently from this repository via [GitHub Actions](.github/workflows/release.yml) (with `SHA256SUMS.txt`), or you can inspect the code and build locally in ~10 seconds (instructions below).
 
 ---
 
@@ -35,16 +36,22 @@ On Windows 11 with NVIDIA GPUs and Dolby Vision OLED monitors (such as the **Ali
 2. Make sure Windows 11 HDR + Dolby Vision is active on your desktop.
 3. Run **`dv_tray.exe`**.
    - On first run it creates `dv_games.txt` (whitelist) and `dv_hook.ini` next to the `.exe`.
-   - Right-click the tray icon → **Edit dv_games.txt** and add the `.exe` names of your single-player HDR games (one per line), then click **Reload dv_games.txt**.
+   - Right-click the tray icon → **Edit dv_games.txt** and add the `.exe` names of your single-player HDR games (one per line), then click **Reload Config & Whitelist**.
 4. Launch your game normally — `dv_tray.exe` injects `dv_hook.dll` automatically.
 
-### In-Game Hotkeys
+### In-Game Hotkeys (Configurable via Tray Menu or `dv_hook.ini`)
 
-| Hotkey | Action |
-| :--- | :--- |
-| **`Ctrl + Alt + F9`** | Cycle tone-mapping mode (`0: Passthrough` → `1: Static Meta` → `2: Dynamic L1`) |
-| **`Ctrl + Alt + F10`** | Toggle persistent in-shader Micro-HUD (shows active mode, API, game metadata & live GPU `L1 PEAK`) |
-| **`Ctrl + Alt + F8`** | Hot-reload `dv_hook.ini` without restarting the game |
+Right-click the tray icon → **Configure Hotkeys...** (or click the hotkey bar in the **Live Status** window) to rebind or clear any hotkey interactively — changes are saved to `dv_hook.ini` and applied to running games immediately without restarting.
+
+Defaults work on every keyboard layout (including 60%/65%/75% keyboards without `End`/`PgUp`) and avoid `F5`/`F9` (Quick Save/Load in RPGs like Cyberpunk 2077) and `Alt+Z`/`Alt+R` (NVIDIA Overlay):
+
+| Default Hotkey | INI Key | Action |
+| :--- | :--- | :--- |
+| **`Ctrl + Alt + [`** | `hotkey_cycle_mode` | Cycle tone-mapping mode (`0: Passthrough` → `1: Static Meta` → `2: Dynamic L1`) |
+| **`Ctrl + Alt + ]`** | `hotkey_toggle_hud` | Toggle persistent in-shader Micro-HUD (shows active mode, API, game metadata & live GPU `L1 PEAK`) |
+| **`Ctrl + Alt + \`** | `hotkey_reload_ini` | Hot-reload `dv_hook.ini` (including updated hotkeys) without restarting the game |
+
+Manual `dv_hook.ini` syntax: `[Ctrl+][Alt+][Shift+][Win+]<Key>` (case-insensitive) or `None` / `Off` to disable. Supports `A`–`Z`, `0`–`9`, `F1`–`F24`, `Num0`–`Num9`, `Insert`/`Ins`, `Delete`/`Del`, `Home`, `End`, `PageUp`/`PgUp`, `PageDown`/`PgDn`, `Pause`, `ScrollLock`, punctuation keys (`[`, `]`, `\`, `-`, `=`, `Semicolon`, etc.), or raw hex virtual-key codes (e.g. `0x78`). Exact modifier matching is enforced so combos never misfire on single-key presses.
 
 ### Tone-Mapping Modes
 
@@ -80,6 +87,11 @@ osd_startup_toast = 1
 ; Spoof NVAPI HDR10+ Gaming capabilities/output mode (e.g. Cyberpunk 2077)
 spoof_hdr10plus_gaming = 1
 spoof_hdr10plus_ext = 0x59
+
+; Configurable in-game hotkeys (also editable via Tray -> Configure Hotkeys..., or set to None)
+hotkey_cycle_mode = Ctrl+Alt+[
+hotkey_toggle_hud = Ctrl+Alt+]
+hotkey_reload_ini = Ctrl+Alt+\
 ```
 
 ---
@@ -109,15 +121,15 @@ spoof_hdr10plus_ext = 0x59
 
 ## Building from Source (Windows, MSVC + CMake)
 
-No external libraries and **no NVAPI SDK installation required** (NVAPI functions are resolved dynamically from `nvapi64.dll` via `nvapi_QueryInterface`).
+No external libraries, **no NVAPI SDK installation**, and **no VC++ Redistributable** required (NVAPI functions are resolved dynamically from `nvapi64.dll` via `nvapi_QueryInterface`, and Release builds link the CRT statically).
 
 ```powershell
-# From "x64 Native Tools Command Prompt for VS 2022/2026" (or after vcvars64.bat)
-cmake -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+# Standard PowerShell (with Visual Studio 2022/2026 Desktop C++ workload + CMake installed)
+cmake -B build -A x64
+cmake --build build --config Release
 ```
 
-Binaries will be placed in `build\`.
+Release binaries will be placed in `build\Release\` (or `build\` if using `-G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release`).
 
 ## License
 

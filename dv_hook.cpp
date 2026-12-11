@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -69,9 +70,19 @@ static void logMsg(const char* fmt, ...) {
 // Configuration (dv_hook.ini next to dv_hook.dll) + OSD Toast State
 // ============================================================================
 
+struct HotkeyBinding {
+    bool enabled = false;
+    bool ctrl = false;
+    bool alt = false;
+    bool shift = false;
+    bool win = false;
+    UINT vk = 0;
+    std::string display = "None";
+};
+
 struct HookConfig {
-    int mode = 2;                     // 0 = Passthrough, 1 = StaticMeta, 2 = DynamicL1
-    float targetPeakNits = 499.0f;    // AW3225QF DV Dark EDID peak
+    int mode = 0;                     // 0 = Passthrough, 1 = StaticMeta, 2 = DynamicL1
+    float targetPeakNits = 499.0f;    // Auto-detected display peak in nits
     float fallbackSourcePeak = 1000.0f;
     float l1AdaptUp = 0.15f;
     float l1AdaptDown = 0.05f;
@@ -82,6 +93,12 @@ struct HookConfig {
     int osdStartupToast = 1;          // Show brief toast on first HDR frame
     int spoofHdr10PlusGaming = 1;     // Spoof HDR10+ Gaming caps/output mode for games like Cyberpunk 2077
     int spoofHdr10PlusExt = 0x59;     // CTA-861 HDR10+ Gaming VSVDB capability byte (AppVer=1 + Gaming/SSTM/VRR)
+
+    // Configurable in-game hotkeys (defaults work on 60%/65%/75%/TKL/full keyboards
+    // and avoid F5/F9 quick-save/load & Alt+Z/R overlays)
+    HotkeyBinding hkCycleMode{true, true, true, false, false, VK_OEM_4, "Ctrl+Alt+["};
+    HotkeyBinding hkToggleHud{true, true, true, false, false, VK_OEM_6, "Ctrl+Alt+]"};
+    HotkeyBinding hkReloadIni{true, true, true, false, false, VK_OEM_5, "Ctrl+Alt+\\"};
 };
 
 static std::mutex g_cfgMutex;
@@ -95,6 +112,7 @@ static std::atomic<uint32_t> g_spoofedSourceCs{0xFFFFFFFFu}; // 0xFFFFFFFF = uns
 static DvSharedMemory g_shm;
 static LONG g_lastHandledCmdSeq = 0;
 static LONG g_lastHandledToggleOsdSeq = 0;
+static LONG g_lastHandledReloadSeq = 0;
 
 static void triggerOsdToast(float seconds = -1.0f) {
     float dur = (seconds > 0.0f) ? seconds : g_cfg.osdToastSec;
@@ -127,15 +145,178 @@ static std::string trimStr(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
+static std::string toLowerAscii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+static bool parseKeyToken(const std::string& tokLower, UINT& outVk, std::string& outName) {
+    if (tokLower.size() == 1) {
+        char c = tokLower[0];
+        if (c >= 'a' && c <= 'z') {
+            outVk = static_cast<UINT>('A' + (c - 'a'));
+            outName.assign(1, static_cast<char>('A' + (c - 'a')));
+            return true;
+        }
+        if (c >= '0' && c <= '9') {
+            outVk = static_cast<UINT>('0' + (c - '0'));
+            outName.assign(1, c);
+            return true;
+        }
+    }
+
+    if (tokLower.size() >= 2 && tokLower[0] == 'f') {
+        bool allDigits = true;
+        for (size_t i = 1; i < tokLower.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(tokLower[i]))) { allDigits = false; break; }
+        }
+        if (allDigits) {
+            int n = std::atoi(tokLower.c_str() + 1);
+            if (n >= 1 && n <= 24) {
+                outVk = static_cast<UINT>(VK_F1 + (n - 1));
+                outName = "F" + std::to_string(n);
+                return true;
+            }
+        }
+    }
+
+    auto parseNumpadDigit = [&](const char* prefix) -> bool {
+        size_t plen = std::strlen(prefix);
+        if (tokLower.size() == plen + 1 && tokLower.compare(0, plen, prefix) == 0 &&
+            tokLower[plen] >= '0' && tokLower[plen] <= '9') {
+            int d = tokLower[plen] - '0';
+            outVk = static_cast<UINT>(VK_NUMPAD0 + d);
+            outName = "Num" + std::to_string(d);
+            return true;
+        }
+        return false;
+    };
+    if (parseNumpadDigit("num") || parseNumpadDigit("numpad")) return true;
+
+    struct KeyAlias { const char* alias; UINT vk; const char* canon; };
+    static const KeyAlias kAliases[] = {
+        {"pageup", VK_PRIOR, "PageUp"}, {"pgup", VK_PRIOR, "PageUp"}, {"prior", VK_PRIOR, "PageUp"},
+        {"pagedown", VK_NEXT, "PageDown"}, {"pgdn", VK_NEXT, "PageDown"}, {"next", VK_NEXT, "PageDown"},
+        {"home", VK_HOME, "Home"},
+        {"end", VK_END, "End"},
+        {"insert", VK_INSERT, "Insert"}, {"ins", VK_INSERT, "Insert"},
+        {"delete", VK_DELETE, "Delete"}, {"del", VK_DELETE, "Delete"},
+        {"pause", VK_PAUSE, "Pause"}, {"break", VK_PAUSE, "Pause"},
+        {"scrolllock", VK_SCROLL, "ScrollLock"}, {"scrlk", VK_SCROLL, "ScrollLock"},
+        {"printscreen", VK_SNAPSHOT, "PrintScreen"}, {"prtsc", VK_SNAPSHOT, "PrintScreen"}, {"snapshot", VK_SNAPSHOT, "PrintScreen"},
+        {"space", VK_SPACE, "Space"},
+        {"tab", VK_TAB, "Tab"},
+        {"backspace", VK_BACK, "Backspace"}, {"bs", VK_BACK, "Backspace"},
+        {"enter", VK_RETURN, "Enter"}, {"return", VK_RETURN, "Enter"},
+        {"esc", VK_ESCAPE, "Esc"}, {"escape", VK_ESCAPE, "Esc"},
+        {"up", VK_UP, "Up"}, {"down", VK_DOWN, "Down"}, {"left", VK_LEFT, "Left"}, {"right", VK_RIGHT, "Right"},
+        {"numadd", VK_ADD, "NumAdd"}, {"numsub", VK_SUBTRACT, "NumSub"},
+        {"nummul", VK_MULTIPLY, "NumMul"}, {"numdiv", VK_DIVIDE, "NumDiv"}, {"numdec", VK_DECIMAL, "NumDec"},
+        {"minus", VK_OEM_MINUS, "-"}, {"-", VK_OEM_MINUS, "-"},
+        {"equals", VK_OEM_PLUS, "="}, {"equal", VK_OEM_PLUS, "="}, {"=", VK_OEM_PLUS, "="},
+        {"lbracket", VK_OEM_4, "["}, {"[", VK_OEM_4, "["},
+        {"rbracket", VK_OEM_6, "]"}, {"]", VK_OEM_6, "]"},
+        {"backslash", VK_OEM_5, "\\"}, {"\\", VK_OEM_5, "\\"},
+        {"semicolon", VK_OEM_1, "Semicolon"}, {";", VK_OEM_1, "Semicolon"},
+        {"apostrophe", VK_OEM_7, "'"}, {"quote", VK_OEM_7, "'"}, {"'", VK_OEM_7, "'"},
+        {"comma", VK_OEM_COMMA, ","}, {",", VK_OEM_COMMA, ","},
+        {"period", VK_OEM_PERIOD, "."}, {".", VK_OEM_PERIOD, "."},
+        {"slash", VK_OEM_2, "/"}, {"/", VK_OEM_2, "/"},
+        {"grave", VK_OEM_3, "~"}, {"tilde", VK_OEM_3, "~"}, {"`", VK_OEM_3, "~"}, {"~", VK_OEM_3, "~"},
+    };
+    for (const auto& a : kAliases) {
+        if (tokLower == a.alias) {
+            outVk = a.vk;
+            outName = a.canon;
+            return true;
+        }
+    }
+
+    if (tokLower.size() > 2 && tokLower[0] == '0' && tokLower[1] == 'x') {
+        char* endPtr = nullptr;
+        unsigned long val = std::strtoul(tokLower.c_str(), &endPtr, 16);
+        if (endPtr && *endPtr == '\0' && val >= 1 && val <= 0xFE) {
+            outVk = static_cast<UINT>(val);
+            char hexBuf[16]{};
+            std::snprintf(hexBuf, sizeof(hexBuf), "0x%02lX", val);
+            outName = hexBuf;
+            return true;
+        }
+    }
+    return false;
+}
+
+static HotkeyBinding parseHotkeyString(const std::string& raw, const HotkeyBinding& fallback, const char* keyNameForLog) {
+    std::string trimmed = trimStr(raw);
+    std::string low = toLowerAscii(trimmed);
+    if (low.empty() || low == "none" || low == "off" || low == "disabled" || low == "0") {
+        return HotkeyBinding{false, false, false, false, false, 0, "None"};
+    }
+
+    HotkeyBinding out{};
+    std::string keyName;
+    size_t pos = 0;
+    while (pos <= trimmed.size()) {
+        size_t plus = trimmed.find('+', pos);
+        std::string part = (plus == std::string::npos) ? trimmed.substr(pos) : trimmed.substr(pos, plus - pos);
+        part = toLowerAscii(trimStr(part));
+        if (!part.empty()) {
+            if (part == "ctrl" || part == "control") out.ctrl = true;
+            else if (part == "alt" || part == "menu") out.alt = true;
+            else if (part == "shift") out.shift = true;
+            else if (part == "win" || part == "super" || part == "meta") out.win = true;
+            else {
+                UINT vk = 0;
+                std::string canon;
+                if (parseKeyToken(part, vk, canon)) {
+                    out.vk = vk;
+                    keyName = canon;
+                } else {
+                    logMsg("WARN: Unknown hotkey token '%s' in %s='%s'; keeping default %s",
+                           part.c_str(), keyNameForLog, trimmed.c_str(), fallback.display.c_str());
+                    return fallback;
+                }
+            }
+        }
+        if (plus == std::string::npos) break;
+        pos = plus + 1;
+    }
+
+    if (out.vk == 0) {
+        logMsg("WARN: Missing main key in %s='%s'; keeping default %s",
+               keyNameForLog, trimmed.c_str(), fallback.display.c_str());
+        return fallback;
+    }
+
+    out.enabled = true;
+    out.display.clear();
+    if (out.ctrl)  out.display += "Ctrl+";
+    if (out.alt)   out.display += "Alt+";
+    if (out.shift) out.display += "Shift+";
+    if (out.win)   out.display += "Win+";
+    out.display += keyName;
+    return out;
+}
+
+static bool isHotkeyDown(const HotkeyBinding& hk) {
+    if (!hk.enabled || hk.vk == 0) return false;
+    const bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt   = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
+    const bool shift = (GetAsyncKeyState(VK_SHIFT)   & 0x8000) != 0;
+    const bool win   = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
+    if (ctrl != hk.ctrl || alt != hk.alt || shift != hk.shift || win != hk.win) return false;
+    return (GetAsyncKeyState(static_cast<int>(hk.vk)) & 0x8000) != 0;
+}
+
 static void writeDefaultIniIfMissing(const std::string& iniPath) {
     if (GetFileAttributesA(iniPath.c_str()) != INVALID_FILE_ATTRIBUTES) return;
     std::ofstream out(iniPath, std::ios::out | std::ios::trunc);
     if (!out) return;
     out << "; DVFull - Windows 11 Dolby Vision (LLDV) Lock & GPU Tone-Mapper Config\n"
-        << "; Hotkeys in-game:\n"
-        << ";   Ctrl+Alt+F9  = Cycle mode (0=Passthrough -> 1=StaticMeta -> 2=DynamicL1)\n"
-        << ";   Ctrl+Alt+F10 = Toggle persistent in-game OSD HUD + log status\n"
-        << ";   Ctrl+Alt+F8  = Reload dv_hook.ini on the fly\n\n"
+        << "; Configurable hotkeys syntax: [Ctrl+][Alt+][Shift+][Win+]<Key> or None to disable.\n"
+        << "; Examples: Ctrl+Alt+[, Ctrl+Alt+Insert, Ctrl+Shift+M, Alt+Home, Num1, 0x78, None\n\n"
         << "[General]\n"
         << "; 0 = Passthrough (0.00ms, DV Dark lock only), 1 = StaticMeta BT.2390, 2 = DynamicL1\n"
         << "mode = 0\n"
@@ -150,7 +331,11 @@ static void writeDefaultIniIfMissing(const std::string& iniPath) {
         << "osd_toast_sec = 3.0\n"
         << "osd_startup_toast = 1\n"
         << "spoof_hdr10plus_gaming = 1\n"
-        << "spoof_hdr10plus_ext = 0x59\n";
+        << "spoof_hdr10plus_ext = 0x59\n\n"
+        << "; In-game hotkeys (defaults work on 60%/65%/75%/TKL/full keyboards)\n"
+        << "hotkey_cycle_mode = Ctrl+Alt+[\n"
+        << "hotkey_toggle_hud = Ctrl+Alt+]\n"
+        << "hotkey_reload_ini = Ctrl+Alt+\\\n";
 }
 
 // Live captured Windows 11 Dolby Vision system metadata template + auto display peak
@@ -171,14 +356,19 @@ static void loadConfig() {
     if (in) {
         std::string line;
         while (std::getline(in, line)) {
-            size_t sc = line.find_first_of(";#");
-            if (sc != std::string::npos) line = line.substr(0, sc);
-            line = trimStr(line);
-            if (line.empty() || line[0] == '[') continue;
-            size_t eq = line.find('=');
+            std::string t = trimStr(line);
+            if (t.empty() || t[0] == ';' || t[0] == '#' || t[0] == '[') continue;
+            // Strip inline comments only when preceded by whitespace (preserves e.g. Ctrl+Alt+;)
+            for (size_t i = 1; i < t.size(); ++i) {
+                if ((t[i] == ';' || t[i] == '#') && (t[i - 1] == ' ' || t[i - 1] == '\t')) {
+                    t = trimStr(t.substr(0, i));
+                    break;
+                }
+            }
+            size_t eq = t.find('=');
             if (eq == std::string::npos) continue;
-            std::string k = trimStr(line.substr(0, eq));
-            std::string v = trimStr(line.substr(eq + 1));
+            std::string k = trimStr(t.substr(0, eq));
+            std::string v = trimStr(t.substr(eq + 1));
             if (k == "mode") cfg.mode = std::clamp(std::atoi(v.c_str()), 0, 2);
             else if (k == "target_peak_nits") {
                 float parsed = static_cast<float>(std::atof(v.c_str()));
@@ -198,6 +388,9 @@ static void loadConfig() {
             else if (k == "osd_startup_toast") cfg.osdStartupToast = (std::atoi(v.c_str()) != 0) ? 1 : 0;
             else if (k == "spoof_hdr10plus_gaming") cfg.spoofHdr10PlusGaming = (std::atoi(v.c_str()) != 0) ? 1 : 0;
             else if (k == "spoof_hdr10plus_ext") cfg.spoofHdr10PlusExt = static_cast<int>(std::strtol(v.c_str(), nullptr, 0));
+            else if (k == "hotkey_cycle_mode") cfg.hkCycleMode = parseHotkeyString(v, cfg.hkCycleMode, "hotkey_cycle_mode");
+            else if (k == "hotkey_toggle_hud") cfg.hkToggleHud = parseHotkeyString(v, cfg.hkToggleHud, "hotkey_toggle_hud");
+            else if (k == "hotkey_reload_ini") cfg.hkReloadIni = parseHotkeyString(v, cfg.hkReloadIni, "hotkey_reload_ini");
         }
     }
 
@@ -209,15 +402,17 @@ static void loadConfig() {
         }
         g_lastHandledCmdSeq = s->commandSeq;
         g_lastHandledToggleOsdSeq = s->toggleOsdSeq;
+        g_lastHandledReloadSeq = s->reloadConfigSeq;
     }
 
     {
         std::lock_guard<std::mutex> lk(g_cfgMutex);
         g_cfg = cfg;
     }
-    logMsg("Config loaded (%s): mode=%d (%s), targetPeak=%.1f (auto=%.1f), fallbackPeak=%.1f, osdToast=%.1fs, spoofH10PG=%d, spoofExt=0x%X",
+    logMsg("Config loaded (%s): mode=%d (%s), targetPeak=%.1f (auto=%.1f), fallbackPeak=%.1f, osdToast=%.1fs, spoofH10PG=%d, spoofExt=0x%X, hotkeys=[mode=%s, hud=%s, reload=%s]",
            iniPath.c_str(), cfg.mode, modeLabel(cfg.mode), cfg.targetPeakNits, g_autoTargetPeakNits,
-           cfg.fallbackSourcePeak, cfg.osdToastSec, cfg.spoofHdr10PlusGaming, cfg.spoofHdr10PlusExt);
+           cfg.fallbackSourcePeak, cfg.osdToastSec, cfg.spoofHdr10PlusGaming, cfg.spoofHdr10PlusExt,
+           cfg.hkCycleMode.display.c_str(), cfg.hkToggleHud.display.c_str(), cfg.hkReloadIni.display.c_str());
 }
 
 static HookConfig getConfigSnapshot() {
@@ -1589,22 +1784,30 @@ static void pollHotkeysAndTrayCommands(IDXGISwapChain4* activeSc4) {
             if (!next) triggerOsdToast(1.5f);
             logMsg("[TRAY CMD] Persistent in-game HUD -> %s", next ? "ON" : "OFF");
         }
+        LONG reloadSeq = s->reloadConfigSeq;
+        if (reloadSeq != g_lastHandledReloadSeq) {
+            g_lastHandledReloadSeq = reloadSeq;
+            loadConfig();
+            triggerOsdToast();
+            logMsg("[TRAY CMD] Reloaded dv_hook.ini");
+        }
     }
 
-    // 2. Check hotkeys (debounced)
-    static bool prevF8 = false, prevF9 = false, prevF10 = false;
-    const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-    const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-    if (!ctrl || !alt) {
-        prevF8 = prevF9 = prevF10 = false;
-        return;
+    // 2. Check configurable hotkeys (edge-triggered, exact modifier match)
+    static bool prevCycle = false, prevHud = false, prevReload = false;
+    HotkeyBinding hkCycle, hkHud, hkReload;
+    {
+        std::lock_guard<std::mutex> lk(g_cfgMutex);
+        hkCycle  = g_cfg.hkCycleMode;
+        hkHud    = g_cfg.hkToggleHud;
+        hkReload = g_cfg.hkReloadIni;
     }
 
-    const bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-    const bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-    const bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+    const bool curCycle  = isHotkeyDown(hkCycle);
+    const bool curHud    = isHotkeyDown(hkHud);
+    const bool curReload = isHotkeyDown(hkReload);
 
-    if (f9 && !prevF9) {
+    if (curCycle && !prevCycle) {
         int newMode = 0;
         int beep = 0;
         {
@@ -1617,17 +1820,18 @@ static void pollHotkeysAndTrayCommands(IDXGISwapChain4* activeSc4) {
             s->desiredMode = newMode;
         }
         triggerOsdToast();
-        logMsg("[HOTKEY Ctrl+Alt+F9] Mode -> %d (%s)", newMode, modeLabel(newMode));
+        logMsg("[HOTKEY %s] Mode -> %d (%s)", hkCycle.display.c_str(), newMode, modeLabel(newMode));
         if (beep) Beep(static_cast<DWORD>(440 + newMode * 220), 60);
     }
 
-    if (f8 && !prevF8) {
+    if (curReload && !prevReload) {
         loadConfig();
         triggerOsdToast();
+        logMsg("[HOTKEY %s] Reloaded dv_hook.ini", hkReload.display.c_str());
         if (getConfigSnapshot().hotkeyBeep) Beep(1046, 50);
     }
 
-    if (f10 && !prevF10) {
+    if (curHud && !prevHud) {
         bool next = !g_osdPersistent.load(std::memory_order_relaxed);
         g_osdPersistent.store(next, std::memory_order_relaxed);
         if (!next) triggerOsdToast(1.5f);
@@ -1637,7 +1841,8 @@ static void pollHotkeysAndTrayCommands(IDXGISwapChain4* activeSc4) {
         auto it = g_swapStates.find(activeSc4);
         if (it != g_swapStates.end() && it->second) {
             const auto& st = *it->second;
-            logMsg("[HOTKEY Ctrl+Alt+F10] HUD=%s | sc=%p %ux%u fmt=%d cs=%d mode=%d(%s) target=%.1f maxMaster=%.1f maxCLL=%u maxFALL=%u dx12Q=%p presents=%llu",
+            logMsg("[HOTKEY %s] HUD=%s | sc=%p %ux%u fmt=%d cs=%d mode=%d(%s) target=%.1f maxMaster=%.1f maxCLL=%u maxFALL=%u dx12Q=%p presents=%llu",
+                   hkHud.display.c_str(),
                    next ? "ON" : "OFF",
                    activeSc4, st.width, st.height, static_cast<int>(st.format), static_cast<int>(st.colorSpace),
                    cfg.mode, modeLabel(cfg.mode), cfg.targetPeakNits,
@@ -1650,9 +1855,9 @@ static void pollHotkeysAndTrayCommands(IDXGISwapChain4* activeSc4) {
         if (cfg.hotkeyBeep) Beep(next ? 880 : 523, 50);
     }
 
-    prevF8 = f8;
-    prevF9 = f9;
-    prevF10 = f10;
+    prevCycle  = curCycle;
+    prevHud    = curHud;
+    prevReload = curReload;
 }
 
 static void publishSharedTelemetryLocked(const GameSwapChainState& st, const HookConfig& cfg, DvBackendType backend, uint64_t nowMs) {
