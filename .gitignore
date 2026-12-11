@@ -1,0 +1,23 @@
+# Build outputs
+build/
+out/
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+
+# Local test artifacts & personal EDID dumps
+edid_test.ps1
+edid_backup*.bin
+*.old.*
+*.bak.*
+*.prev.*
+*.log
+
+# User runtime configs (auto-generated on first run)
+dv_games.txt
+dv_hook.ini
